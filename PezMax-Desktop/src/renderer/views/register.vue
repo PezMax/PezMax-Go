@@ -239,7 +239,13 @@
                 </div>
               </el-form-item>
 
-              <div class="action-row">
+              <el-alert
+                v-if="registered && !loading"
+                title="账号已创建，自动登录未完成。请点击上方「登录」。"
+                type="warning"
+                :closable="false"
+              />
+              <div v-else class="action-row">
                 <el-button class="ghost-button" @click.prevent="handleRegisterPrev">上一步</el-button>
                 <el-button
                   :loading="loading"
@@ -322,8 +328,11 @@
 </template>
 
 <script setup>
-import { ElMessageBox } from "element-plus"
+import { ElMessage } from 'element-plus'
+import { getCurrentInstance, onUnmounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { getCodeImg, register } from "@/api/login"
+import useUserStore from '@/store/modules/user'
 import logo from '@/assets/logo/logo.png'
 import defaultSettings from '@/settings'
 import { PTMJ_AUTH_ROUTES } from '@/constants/ptmjAuth'
@@ -332,6 +341,7 @@ import defAva from '@/assets/images/default_avatar.jpg'
 const title = import.meta.env.VITE_APP_TITLE
 const footerContent = defaultSettings.footerContent
 const router = useRouter()
+const userStore = useUserStore()
 const { proxy } = getCurrentInstance()
 
 const step = ref(1)
@@ -406,6 +416,7 @@ const registerRules = {
 
 const codeUrl = ref("")
 const loading = ref(false)
+const registered = ref(false)
 const captchaEnabled = ref(true)
 
 function clearRegisterValidation() {
@@ -473,60 +484,20 @@ function handleRegisterSubmit() {
   })
 }
 
-function doRegister() {
+async function doRegister() {
+  if (loading.value || registered.value) return
   loading.value = true
-  register(registerForm.value).then(() => {
-      //sxm-2026-05-19-修改注册成功提示框样式，使用Flexbox实现文字和按钮完全居中
-      ElMessageBox.alert(
-        `<p style="
-    color: #666;
-    font-size: 18px;
-    margin: 0 0 30px 0;
-    text-align: center;
-  ">
-    您的账号已注册成功
-  </p>
-  <button
-    onclick="document.querySelector('.el-message-box__btns').querySelector('button').click()"
-    style="
-      display: block;
-      margin: 0 auto;
-      background: #81D4FA;
-      color: white;
-      border: none;
-      padding: 12px 60px;
-      border-radius: 8px;
-      font-size: 16px;
-      cursor: pointer;
-      font-weight: 500;
-      transition: all 0.3s;
-      box-shadow: 0 4px 12px rgba(100, 181, 246, 0.3);
-    "
-    onmouseover="this.style.transform='translateY(-2px)'; this.style.boxShadow='0 6px 16px rgba(100, 181, 246, 0.4)'"
-    onmouseout="this.style.transform='translateY(0)'; this.style.boxShadow='0 4px 12px rgba(100, 181, 246, 0.3)'"
-  >
-    确定
-  </button>
-        `,
-        '', //sxm-2026-05-19-清空标题但保留对话框结构
-        {
-          dangerouslyUseHTMLString: true,
-          showConfirmButton: false, //sxm-2026-05-19-隐藏默认确认按钮，使用自定义按钮
-          showCancelButton: false,  //sxm-2026-05-19-隐藏取消按钮
-          closeOnClickModal: false,
-          closeOnPressEscape: false,
-          customClass: 'custom-register-success-dialog'
-        }
-      ).then(() => {
-        router.push(PTMJ_AUTH_ROUTES.login)
-      }).catch(() => {})
-    }).catch(() => {
-      if (captchaEnabled.value) {
-        getCode()
-      }
-    }).finally(() => {
-      loading.value = false
-    })
+  try {
+    const res = await register({ ...registerForm.value, autoLogin: true })
+    registered.value = true
+    userStore.acceptSession(res.data?.token)
+    await router.replace('/')
+    ElMessage.success('注册成功，已登录')
+  } catch {
+    if (!registered.value && captchaEnabled.value) getCode()
+  } finally {
+    loading.value = false
+  }
 }
 
 function getCode() {
@@ -1089,34 +1060,6 @@ onUnmounted(() => {
   .ghost-button,
   .submit-button {
     height: 42px;
-  }
-}
-
-/* sxm-2026-05-19-注册成功提示框居中样式 */
-:global(.custom-register-success-dialog) {
-  position: fixed !important; /* sxm-2026-05-19 */
-  top: 50% !important; /* sxm-2026-05-19 */
-  left: 50% !important; /* sxm-2026-05-19 */
-  transform: translate(-50%, -50%) !important; /* sxm-2026-05-19 */
-  margin: 0 !important; /* sxm-2026-05-19 */
-
-  .el-message-box__header {
-    display: none; /* sxm-2026-05-19 */
-  }
-
-  .el-message-box__content {
-    padding: 0 !important; /* sxm-2026-05-19 */
-    text-align: center !important; /* sxm-2026-05-19 */
-  }
-
-  .el-message-box__message {
-    margin: 0 !important; /* sxm-2026-05-19 */
-    padding: 0 !important; /* sxm-2026-05-19 */
-    width: 100% !important; /* sxm-2026-05-19 */
-    display: flex !important; /* sxm-2026-05-19 */
-    flex-direction: column !important; /* sxm-2026-05-19 */
-    align-items: center !important; /* sxm-2026-05-19 */
-    justify-content: center !important; /* sxm-2026-05-19 */
   }
 }
 

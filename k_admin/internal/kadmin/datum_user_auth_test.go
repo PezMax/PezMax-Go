@@ -1743,6 +1743,71 @@ func TestDatumRegisterCreatesUserAndSecurity(t *testing.T) {
 	}
 }
 
+type unavailableDatumSessionRedis struct{}
+
+func (unavailableDatumSessionRedis) do(...string) (interface{}, error) {
+	return nil, errors.New("session storage unavailable")
+}
+
+func TestDatumRegisterAutoLogin(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		autoLogin   bool
+		unavailable bool
+		wantToken   bool
+	}{
+		{name: "legacy_client"},
+		{name: "session_after_registration", autoLogin: true, wantToken: true},
+		{name: "account_survives_session_failure", autoLogin: true, unavailable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, db := newDatumAuthStore(t, nil)
+			if tc.unavailable {
+				store.datum = newDatumIdentity("test:datum", unavailableDatumSessionRedis{}, time.Hour)
+			}
+			seedDatumCaptcha(t, store, "cap-auto-login")
+			engine := datumEngine(t, store)
+			res := datumJSON(t, engine, http.MethodPost, "/datum/user/register", "", map[string]interface{}{
+				"username": "register-user", "password": "pass123", "confirmPassword": "pass123",
+				"securityQuestionOne": "q1", "securityAnswerOne": "a1",
+				"securityQuestionTwo": "q2", "securityAnswerTwo": "a2",
+				"securityQuestionThree": "q3", "securityAnswerThree": "a3",
+				"code": "123456", "uuid": "cap-auto-login", "autoLogin": tc.autoLogin,
+			})
+			if res.Code != http.StatusOK {
+				t.Fatalf("registration status = %d", res.Code)
+			}
+			data := datumBody(t, res)["data"].(map[string]interface{})
+			account := db.users["register-user"]
+			if account == nil || data["userId"] != float64(account.UserID) {
+				t.Fatal("registration did not retain the created account")
+			}
+			token, _ := data["token"].(string)
+			if (token != "") != tc.wantToken {
+				t.Fatalf("session token present = %t, want %t", token != "", tc.wantToken)
+			}
+			if tc.wantToken {
+				if res.Header().Get("Cache-Control") != "no-store" {
+					t.Fatal("registration response with a session must not be cached")
+				}
+				if expiresAt, _ := data["expiresAt"].(float64); expiresAt <= float64(time.Now().UnixMilli()) {
+					t.Fatal("registration session has no future expiry")
+				}
+				info := datumJSON(t, engine, http.MethodGet, "/datum/user/getInfo", token, nil)
+				if info.Code != http.StatusOK {
+					t.Fatalf("session from registration cannot fetch profile: HTTP %d", info.Code)
+				}
+				user := datumBody(t, info)["data"].(map[string]interface{})["user"].(map[string]interface{})
+				if user["userId"] != data["userId"] {
+					t.Fatal("registration session belongs to a different user")
+				}
+			} else if _, exists := data["expiresAt"]; exists {
+				t.Fatal("registration returned an expiry without a token")
+			}
+		})
+	}
+}
+
 func TestDatumRegisterDoesNotLeaveUserWhenSecurityInsertFails(t *testing.T) {
 	store, db := newDatumAuthStore(t, nil)
 	db.securityInsertErr = errors.New("security insert failed")

@@ -583,6 +583,7 @@ type datumRegisterRequest struct {
 	Code                  string `json:"code"`
 	UUID                  string `json:"uuid"`
 	Avatar                string `json:"avatar"`
+	AutoLogin             bool   `json:"autoLogin"`
 }
 
 func (s *Store) datumRegister(c *gin.Context) {
@@ -655,7 +656,17 @@ func (s *Store) datumRegister(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "注册失败")
 		return
 	}
-	success(c, gin.H{"userId": userID})
+	result := gin.H{"userId": userID}
+	if req.AutoLogin {
+		// The account is already committed; a session storage failure does
+		// not turn registration into a failure or invite a duplicate retry.
+		if token, expiresAt, err := s.datum.IssueSession(userID, passwordHash); err == nil {
+			c.Header("Cache-Control", "no-store")
+			result["token"] = token
+			result["expiresAt"] = expiresAt.UnixMilli()
+		}
+	}
+	success(c, result)
 }
 
 func (s *Store) datumSecurityQuestions(c *gin.Context) {
