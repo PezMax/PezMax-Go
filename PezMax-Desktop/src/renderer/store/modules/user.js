@@ -20,6 +20,11 @@ const useUserStore = defineStore(
       permissions: []
     }),
     actions: {
+      acceptSession(token) {
+        if (!token) throw new Error('登录响应缺少会话凭证')
+        setToken(token)
+        this.$reset()
+      },
       // 登录
       login(userInfo) {
         const username = (userInfo.userName ?? userInfo.username ?? '').trim() //LYZ三次修改：兼容userName/username两种登录字段
@@ -28,13 +33,7 @@ const useUserStore = defineStore(
         const uuid = userInfo.uuid
         return new Promise((resolve, reject) => {
           login(username, password, code, uuid).then(res => {
-          // kadmin 信封：token 在 data 内
-          const token = res.data?.token
-          if (!token) {
-            return reject(new Error('登录响应缺少 token'))
-          }
-          setToken(token)
-          this.token = token
+          this.acceptSession(res.data?.token)
 
            //LYZ四次修改：登录成功后立即获取用户信息，检查是否被封号
           getInfo().then(info => {

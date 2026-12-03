@@ -7,7 +7,7 @@ import * as Vue from 'vue'
 // Compile the real page scripts and mount their Vue lifecycle. Network and
 // Electron boundaries are substituted; the page event handlers remain real.
 export async function mountPage(path, imports = {}, window = {}) {
-  const context = createContext({ console, window, document: { body: { style: {} }, addEventListener() {}, removeEventListener() {} }, setTimeout, clearTimeout })
+  const context = createContext({ console, window, document: { body: { style: {} }, addEventListener() {}, removeEventListener() {} }, setTimeout, clearTimeout, setInterval, clearInterval })
   const filename = new URL(`../../src/renderer/${path}`, import.meta.url)
   const { descriptor } = parse(await readFile(filename, 'utf8'), { filename: filename.pathname })
   const { content } = compileScript(descriptor, { id: path })
