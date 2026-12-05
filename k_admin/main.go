@@ -26,6 +26,7 @@ import (
 
 	"github.com/GoAdminGroup/go-admin/engine"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin"
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/clientip"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/convert"
 	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/fileurl"
 	"github.com/GoAdminGroup/go-admin/modules/config"
@@ -73,6 +74,21 @@ func run() error {
 	log.SetOutput(ginDebugErrorWriter{destination: os.Stderr})
 
 	r := gin.New()
+	// Gin v1.3.0 没有 SetTrustedProxies，ClientIP 会无条件取 X-Forwarded-For 的第一个值，
+	// 客户端可随意伪造。这里关闭它自带的解析，改由 clientip 中间件按白名单处理：
+	// 只有来自 KADMIN_TRUSTED_PROXIES 的请求才读转发头，解析结果写回 RemoteAddr。
+	// 详见 docs/real-client-ip.md。
+	r.ForwardedByClientIP = false
+	trustedIPParser, err := clientip.FromList(os.Getenv("KADMIN_TRUSTED_PROXIES"))
+	if err != nil {
+		return fmt.Errorf("解析 KADMIN_TRUSTED_PROXIES 失败: %w", err)
+	}
+	if trustedIPParser.Trusted() {
+		log.Printf("可信代理已启用：%s", strings.TrimSpace(os.Getenv("KADMIN_TRUSTED_PROXIES")))
+	} else {
+		log.Printf("未配置 KADMIN_TRUSTED_PROXIES，所有转发头将被忽略，客户端 IP 取直连地址")
+	}
+	r.Use(trustedIPParser.Middleware())
 	// 出站 QoS 最外层：bulk（试卷/电子书下载、头像/封面）共享 80% 上行桶，
 	// 其余小响应直通；计量压缩后的线上字节，详见 internal/kadmin/qos.go。
 	qosEnabled, qosDesc := kadmin.SetupEgressQoS(debug)
