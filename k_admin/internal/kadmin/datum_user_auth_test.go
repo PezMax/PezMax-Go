@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/secrets"
 	"github.com/GoAdminGroup/go-admin/modules/db"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
@@ -1956,4 +1957,43 @@ func (f *fakeDatumDB) notificationRows(displayMode string) []map[string]interfac
 		}
 	}
 	return rows
+}
+
+func TestDatumSecurityQuestionsEncryptedAtRestAndRecoverable(t *testing.T) {
+	t.Setenv(secrets.PrimaryKeyEnv, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
+	store, db := newDatumAuthStore(t, nil)
+	engine := datumEngine(t, store)
+
+	seedDatumCaptcha(t, store, "cap-enc-reg")
+	regRec := datumJSON(t, engine, http.MethodPost, "/datum/user/register", "", map[string]string{
+		"username": "enc_alice", "password": "pass123", "confirmPassword": "pass123",
+		"securityQuestionOne": "第一所学校是？", "securityAnswerOne": "一中",
+		"securityQuestionTwo": "母亲的名字是？", "securityAnswerTwo": "张华",
+		"securityQuestionThree": "最喜欢的城市？", "securityAnswerThree": "杭州",
+		"code": "123456", "uuid": "cap-enc-reg",
+	})
+	if regRec.Code != http.StatusOK {
+		t.Fatalf("register status=%d body=%s", regRec.Code, regRec.Body.String())
+	}
+	user := db.users["enc_alice"]
+	storedRow := db.security[user.UserID]
+	if !secrets.IsEncrypted(storedRow[0]) || strings.Contains(storedRow[0], "学校") {
+		t.Fatalf("stored question must be encrypted, got %q", storedRow[0])
+	}
+
+	// 密码找回第一步：服务端自动解密密保问题返回给用户。
+	seedDatumCaptcha(t, store, "cap-enc-q")
+	qRec := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=enc_alice&code=123456&uuid=cap-enc-q", "", nil)
+	if qRec.Code != http.StatusOK || !strings.Contains(qRec.Body.String(), "第一所学校是？") {
+		t.Fatalf("securityQuestions status=%d body=%s", qRec.Code, qRec.Body.String())
+	}
+
+	// 切换错误密钥时必须拒绝解密并返回服务端错误，不得吐出乱码。
+	t.Setenv(secrets.PrimaryKeyEnv, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+	seedDatumCaptcha(t, store, "cap-enc-wrong")
+	wrongKeyRec := datumJSON(t, engine, http.MethodGet, "/datum/user/securityQuestions?userName=enc_alice&code=123456&uuid=cap-enc-wrong", "", nil)
+	if wrongKeyRec.Code != http.StatusInternalServerError {
+		t.Fatalf("wrong key status=%d, want 500", wrongKeyRec.Code)
+	}
 }

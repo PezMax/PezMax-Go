@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GoAdminGroup/go-admin/internal/kadmin/platform/secrets"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -221,6 +222,10 @@ func (r *datumUserRepo) findByUserID(userID int64) (*datumUser, error) {
 }
 
 func (r *datumUserRepo) createWithSecurity(userName, passwordHash, avatar, question, answer string) (int64, error) {
+	storedQuestion, err := secrets.EncryptFromEnv(question)
+	if err != nil {
+		return 0, err
+	}
 	rows, err := r.conn.Query(`WITH created_user AS (
 		INSERT INTO ptmj_user (user_name, password, avatar, status, count, create_time, update_time)
 		VALUES (?, ?, ?, '1', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING user_id
@@ -229,7 +234,7 @@ func (r *datumUserRepo) createWithSecurity(userName, passwordHash, avatar, quest
 		SELECT user_id, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM created_user RETURNING user_id
 	)
 	SELECT user_id FROM created_security`,
-		strings.TrimSpace(userName), passwordHash, avatar, question, answer)
+		strings.TrimSpace(userName), passwordHash, avatar, storedQuestion, answer)
 	if err != nil {
 		return 0, err
 	}
@@ -267,17 +272,21 @@ func (r *datumUserRepo) updateAvatar(userID int64, avatar string) error {
 }
 
 // updateSecurity upserts the pipe-separated Q/A row (answers arrive
-// pre-hashed).
+// pre-hashed; questions are encrypted via secrets.EncryptFromEnv).
 func (r *datumUserRepo) updateSecurity(userID int64, question, answer string) error {
-	_, err := r.conn.Exec(`INSERT INTO ptmj_security (user_id, question, answer, create_time, update_time)
+	storedQuestion, err := secrets.EncryptFromEnv(question)
+	if err != nil {
+		return err
+	}
+	_, err = r.conn.Exec(`INSERT INTO ptmj_security (user_id, question, answer, create_time, update_time)
 		VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
 		ON CONFLICT (user_id) DO UPDATE SET question = EXCLUDED.question, answer = EXCLUDED.answer, update_time = CURRENT_TIMESTAMP`,
-		userID, question, answer)
+		userID, storedQuestion, answer)
 	return err
 }
 
-// securityRow reads the pipe-separated Q/A row: question = q1|q2|q3,
-// answer = bcrypt(a1)|bcrypt(a2)|bcrypt(a3).
+// securityRow reads the pipe-separated Q/A row, transparently decrypting
+// AES-GCM question ciphertexts while remaining compatible with legacy plaintext rows.
 func (r *datumUserRepo) securityRow(userID int64) (question, answer string, found bool, err error) {
 	rows, err := r.conn.Query(`SELECT question, answer FROM ptmj_security WHERE user_id = ?`, userID)
 	if err != nil {
@@ -286,7 +295,12 @@ func (r *datumUserRepo) securityRow(userID int64) (question, answer string, foun
 	if len(rows) == 0 {
 		return "", "", false, nil
 	}
-	return toDatumString(rows[0]["question"]), toDatumString(rows[0]["answer"]), true, nil
+	rawQuestion := toDatumString(rows[0]["question"])
+	plainQuestion, decErr := secrets.DecryptFromEnv(rawQuestion)
+	if decErr != nil {
+		return "", "", false, decErr
+	}
+	return plainQuestion, toDatumString(rows[0]["answer"]), true, nil
 }
 
 func toDatumInt64(value interface{}) int64 {
