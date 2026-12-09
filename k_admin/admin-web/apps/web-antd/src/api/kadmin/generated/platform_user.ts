@@ -6,6 +6,7 @@ export interface PlatformUser {
   userName: string;
   password: string;
   avatar: string;
+  avatarWarning?: string;
   count: number;
   status: string;
   creatBy: string;
@@ -33,7 +34,6 @@ export interface PlatformUserFilters {
   pageSize?: number;
   keyword?: string;
   userName?: string;
-  password?: string;
   avatar?: string;
   status?: string;
   creatBy?: string;
