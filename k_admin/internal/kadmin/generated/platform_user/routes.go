@@ -76,7 +76,6 @@ func (h *handler) list(c *gin.Context) {
 		PageSize:   positiveInt(c.Query("pageSize"), 20),
 		Keyword:    truncate(c.Query("keyword"), 100),
 		UserName:   truncate(c.Query("userName"), 100),
-		Password:   truncate(c.Query("password"), 100),
 		Avatar:     truncate(c.Query("avatar"), 100),
 		Status:     truncate(c.Query("status"), 100),
 		CreatBy:    truncate(c.Query("creatBy"), 100),
@@ -141,11 +140,11 @@ func (h *handler) create(c *gin.Context) {
 		httpx.Fail(c, http.StatusBadRequest, "invalid platform_user payload")
 		return
 	}
-	if message := validatePlatformUserPayload(payload); message != "" {
+	if message := validateCreatePlatformUserPayload(payload); message != "" {
 		httpx.Fail(c, http.StatusBadRequest, message)
 		return
 	}
-	item, err := h.repo.create(payload)
+	item, err := h.repo.create(c.Request.Context(), payload)
 	if err != nil {
 		respondPlatformUserError(c, err)
 		return
@@ -175,7 +174,7 @@ func (h *handler) update(c *gin.Context) {
 		httpx.Fail(c, http.StatusBadRequest, "invalid platform_user payload")
 		return
 	}
-	if message := validatePlatformUserPayload(payload); message != "" {
+	if message := validateUpdatePlatformUserPayload(payload); message != "" {
 		httpx.Fail(c, http.StatusBadRequest, message)
 		return
 	}
@@ -209,9 +208,30 @@ func (h *handler) delete(c *gin.Context) {
 	httpx.Success(c, true)
 }
 
-func validatePlatformUserPayload(payload PlatformUserPayload) string {
-	if strings.TrimSpace(payload.UserName) == "" {
-		return "User Name不能为空"
+func validateCreatePlatformUserPayload(payload PlatformUserPayload) string {
+	if msg := validateUpdatePlatformUserPayload(payload); msg != "" {
+		return msg
+	}
+	trimmedPwd := strings.TrimSpace(payload.Password)
+	if trimmedPwd == "" || trimmedPwd == PasswordMask {
+		return "密码不能为空"
+	}
+	return ""
+}
+
+func validateUpdatePlatformUserPayload(payload PlatformUserPayload) string {
+	userName := strings.TrimSpace(payload.UserName)
+	if userName == "" {
+		return "用户名不能为空"
+	}
+	if len([]rune(userName)) > 64 {
+		return "用户名不能超过 64 个字符"
+	}
+	if payload.Count < 0 {
+		return "上传文件数量不能为负数"
+	}
+	if len([]rune(payload.Remark)) > 500 {
+		return "备注不能超过 500 个字符"
 	}
 	return ""
 }
@@ -220,6 +240,9 @@ func respondPlatformUserError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, errPlatformUserNotFound):
 		httpx.Fail(c, http.StatusNotFound, err.Error())
+	case errors.Is(err, errInvalidPlatformUserReq):
+		msg := strings.TrimPrefix(err.Error(), errInvalidPlatformUserReq.Error()+": ")
+		httpx.Fail(c, http.StatusBadRequest, msg)
 	case strings.Contains(err.Error(), "duplicate key"):
 		httpx.Fail(c, http.StatusConflict, "记录已存在")
 	default:
