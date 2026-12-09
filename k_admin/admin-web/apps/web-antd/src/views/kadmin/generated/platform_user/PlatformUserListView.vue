@@ -46,13 +46,14 @@
             @press-enter="search"
           />
         </a-form-item>
-        <a-form-item label="账号状态（0为封禁，1为正常，与RuoYi相反）">
-          <a-input
+        <a-form-item label="账号状态">
+          <a-select
             v-model:value="filters.status"
             allow-clear
             class="control-md"
-            placeholder="账号状态（0为封禁，1为正常，与RuoYi相反）"
-            @press-enter="search"
+            :options="statusFilterOptions"
+            placeholder="全部状态（字典驱动）"
+            @change="search"
           />
         </a-form-item>
         <a-form-item label="创建者（源库拼写如此，原样保留）">
@@ -166,10 +167,14 @@
             />
           </template>
           <template v-else-if="column.key === 'status'">
-            <a-typography-text
-              :content="record.status ?? '-'"
-              :ellipsis="{ tooltip: record.status ?? '-' }"
-            />
+            <a-space :size="4">
+              <a-tag :color="statusMeta(record.status).color">
+                {{ statusMeta(record.status).label }}
+              </a-tag>
+              <a-tag v-if="statusMeta(record.status).disabled" color="default">
+                字典项已停用
+              </a-tag>
+            </a-space>
           </template>
           <template v-else-if="column.key === 'creatBy'">
             <a-typography-text
@@ -203,6 +208,20 @@
           </template>
           <template v-else-if="column.key === 'action'">
             <a-space :size="2">
+              <a-popconfirm
+                v-if="canUpdate"
+                :title="banToggle(record.status).confirmTitle"
+                @confirm="toggleBan(record)"
+              >
+                <a-button
+                  type="link"
+                  size="small"
+                  :danger="banToggle(record.status).danger"
+                  :loading="togglingUserId === record.userId"
+                >
+                  {{ banToggle(record.status).actionLabel }}
+                </a-button>
+              </a-popconfirm>
               <a-tooltip v-if="canUpdate" title="编辑">
                 <a-button type="text" shape="circle" @click="openEdit(record)">
                   <EditOutlined />
@@ -265,10 +284,16 @@
             @change="markDirty"
           />
         </a-form-item>
-        <a-form-item name="status" label="账号状态（0为封禁，1为正常，与RuoYi相反）">
-          <a-input
+        <a-form-item
+          name="status"
+          label="账号状态"
+          extra="选项由「平台用户状态」字典驱动；封号唯一真源为 ptmj_user.status"
+        >
+          <a-radio-group
             v-model:value="formState.status"
-            placeholder="请输入账号状态（0为封禁，1为正常，与RuoYi相反）"
+            :options="statusFormOptions"
+            option-type="button"
+            button-style="solid"
             @change="markDirty"
           />
         </a-form-item>
@@ -332,13 +357,28 @@ import { useAccess } from '@vben/access';
 import { message, Modal, type FormInstance } from 'ant-design-vue';
 import { computed, onMounted, reactive, ref } from 'vue';
 
+import type { DictionaryData } from '#/api/kadmin/dictionaries';
+import type {
+  PlatformUser,
+  PlatformUserPayload,
+} from '#/api/kadmin/generated/platform_user';
+
+import {
+  defaultPlatformUserStatusValue,
+  editablePlatformUserStatusOptions,
+  filterPlatformUserStatusOptions,
+  getDictionaryData,
+  mergePlatformUserStatusOptions,
+  PLATFORM_USER_STATUS_DICT_TYPE,
+  resolvePlatformUserBanToggle,
+  resolvePlatformUserStatusMeta,
+} from '#/api/kadmin/dictionaries';
 import {
   createPlatformUser,
   deletePlatformUser,
   getPlatformUserList,
   updatePlatformUser,
-  type PlatformUser,
-  type PlatformUserPayload,
+  updatePlatformUserStatus,
 } from '#/api/kadmin/generated/platform_user';
 
 type TablePagination = { current?: number; pageSize?: number };
@@ -349,17 +389,50 @@ const canUpdate = computed(() => hasAccessByCodes(['system:platform_user:update'
 const canDelete = computed(() => hasAccessByCodes(['system:platform_user:delete', '*']));
 
 const loading = ref(false);
+const togglingUserId = ref<null | number>(null);
 const errorText = ref('');
 const items = ref<PlatformUser[]>([]);
 const total = ref(0);
 const page = ref(1);
 const pageSize = ref(20);
+const rawStatusDictItems = ref<DictionaryData[]>([]);
 
-const filters = reactive<Record<string, string>>({
+const statusOptions = computed(() =>
+  mergePlatformUserStatusOptions(rawStatusDictItems.value),
+);
+const statusFilterOptions = computed(() =>
+  filterPlatformUserStatusOptions(statusOptions.value),
+);
+
+function statusMeta(status: null | string | undefined) {
+  return resolvePlatformUserStatusMeta(status, statusOptions.value);
+}
+
+function banToggle(status: null | string | undefined) {
+  return resolvePlatformUserBanToggle(status, statusOptions.value);
+}
+
+// 拉取平台用户状态字典项；接口异常时回退至内置 1/0 兜底配置，不阻塞列表加载。
+async function loadStatusDictionary() {
+  try {
+    const res = await getDictionaryData({
+      dictType: PLATFORM_USER_STATUS_DICT_TYPE,
+    });
+    rawStatusDictItems.value = res.items || [];
+    // 若管理员在字典返回前已打开新建弹窗且尚未改动表单，自动同步字典默认项。
+    if (modalOpen.value && editingId.value === null && !dirty.value) {
+      formState.status = defaultPlatformUserStatusValue(statusOptions.value);
+    }
+  } catch {
+    rawStatusDictItems.value = [];
+  }
+}
+
+const filters = reactive<Record<string, string | undefined>>({
   userName: '',
   password: '',
   avatar: '',
-  status: '',
+  status: undefined,
   creatBy: '',
   createTime: '',
   updateBy: '',
@@ -373,13 +446,13 @@ const columns = [
   { title: 'Password', dataIndex: 'password', key: 'password', width: 160, ellipsis: true },
   { title: 'Avatar', dataIndex: 'avatar', key: 'avatar', width: 160, ellipsis: true },
   { title: '上传文件数量（冗余计数，Go 侧事务维护）', dataIndex: 'count', key: 'count', width: 160, ellipsis: true },
-  { title: '账号状态（0为封禁，1为正常，与RuoYi相反）', dataIndex: 'status', key: 'status', width: 160, ellipsis: true },
+  { title: '账号状态', dataIndex: 'status', key: 'status', width: 150 },
   { title: '创建者（源库拼写如此，原样保留）', dataIndex: 'creatBy', key: 'creatBy', width: 160, ellipsis: true },
   { title: 'Create Time', dataIndex: 'createTime', key: 'createTime', width: 160, ellipsis: true },
   { title: 'Update By', dataIndex: 'updateBy', key: 'updateBy', width: 160, ellipsis: true },
   { title: 'Update Time', dataIndex: 'updateTime', key: 'updateTime', width: 160, ellipsis: true },
   { title: 'Remark', dataIndex: 'remark', key: 'remark', width: 160, ellipsis: true },
-  { title: '操作', key: 'action', width: 120, fixed: 'right' },
+  { title: '操作', key: 'action', width: 170, fixed: 'right' },
 ];
 
 const pagination = computed(() => ({
@@ -426,7 +499,7 @@ function resetSearch() {
   filters.userName = '';
   filters.password = '';
   filters.avatar = '';
-  filters.status = '';
+  filters.status = undefined;
   filters.creatBy = '';
   filters.createTime = '';
   filters.updateBy = '';
@@ -464,14 +537,24 @@ const rules: Record<string, unknown> = {
   userName: [{ required: true, message: '请输入User Name', trigger: 'blur' }],
 };
 
+const editingOriginalStatus = ref<null | string>(null);
+
+const statusFormOptions = computed(() =>
+  editablePlatformUserStatusOptions(
+    statusOptions.value,
+    editingId.value === null ? null : editingOriginalStatus.value,
+  ),
+);
+
 function openCreate() {
   editingId.value = null;
+  editingOriginalStatus.value = null;
   dirty.value = false;
   formState.userName = '';
   formState.password = '';
   formState.avatar = '';
   formState.count = undefined;
-  formState.status = '';
+  formState.status = defaultPlatformUserStatusValue(statusOptions.value);
   formState.creatBy = '';
   formState.createTime = '';
   formState.updateBy = '';
@@ -482,12 +565,14 @@ function openCreate() {
 
 async function openEdit(record: PlatformUser) {
   editingId.value = record.userId;
+  editingOriginalStatus.value = String(record.status ?? '').trim();
   dirty.value = false;
   formState.userName = record.userName;
   formState.password = record.password;
   formState.avatar = record.avatar;
   formState.count = record.count;
-  formState.status = record.status;
+  // 编辑态保留原记录状态，不将空状态静默改写为新建默认值。
+  formState.status = editingOriginalStatus.value;
   formState.creatBy = record.creatBy;
   formState.createTime = record.createTime;
   formState.updateBy = record.updateBy;
@@ -557,6 +642,21 @@ async function submit() {
   }
 }
 
+// 快捷封禁/解封：仅局部更新唯一真源列 ptmj_user.status，不回写整行列表快照。
+async function toggleBan(record: PlatformUser) {
+  const toggle = banToggle(record.status);
+  togglingUserId.value = record.userId;
+  try {
+    await updatePlatformUserStatus(record.userId, toggle.targetStatus);
+    message.success(`账号已切换为「${toggle.targetLabel}」`);
+    await fetchList();
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : '状态切换失败');
+  } finally {
+    togglingUserId.value = null;
+  }
+}
+
 async function remove(record: PlatformUser) {
   try {
     await deletePlatformUser(record.userId);
@@ -568,6 +668,7 @@ async function remove(record: PlatformUser) {
 }
 
 onMounted(() => {
+  void loadStatusDictionary();
   void fetchList();
 });
 </script>
