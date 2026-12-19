@@ -10,8 +10,8 @@
       <div :class="['activity-item', { active: activeView === 'bookmark' }]" @click="$emit('change-view', 'bookmark')" title="外部书签">
         <svg-icon icon-class="link" />
       </div>
-      <AButton type="text" :class="['activity-item', 'assistant-entry', { active: activeView === 'assistant' }]" :aria-pressed="activeView === 'assistant'" aria-label="找资料助手" title="找资料助手" @click="$emit('change-view', 'assistant')">
-        <RobotOutlined />
+      <AButton v-if="librarianReady" type="text" class="activity-item librarian-entry" aria-label="Librarian" title="Librarian" @click="$emit('open-librarian')">
+        <BookOutlined />
       </AButton>
       <div :class="['activity-item', { active: activeView === 'rank' }]" @click="$emit('change-view', 'rank')" title="用户排行">
         <svg-icon icon-class="chart" />
@@ -24,6 +24,9 @@
       </div>
     </div>
     <div class="activity-items-bottom">
+      <div class="activity-item" title="DLC 中心" aria-label="DLC 中心" @click="$emit('open-dlc')">
+        <AppstoreOutlined />
+      </div>
       <div class="activity-item" title="捐赠" @click="$emit('open-donate')">
         <svg-icon icon-class="money" />
       </div>
@@ -36,15 +39,19 @@
 
 <script setup>
 import { Button as AButton } from 'ant-design-vue'
-import { RobotOutlined } from '@ant-design/icons-vue'
+import { AppstoreOutlined, BookOutlined } from '@ant-design/icons-vue'
 
 defineProps({
   activeView: {
     type: String,
     required: true
+  },
+  librarianReady: {
+    type: Boolean,
+    default: false
   }
 })
-defineEmits(['change-view', 'open-donate', 'open-settings'])
+defineEmits(['change-view', 'open-donate', 'open-settings', 'open-dlc', 'open-librarian'])
 </script>
 
 <style scoped lang="scss">
@@ -124,7 +131,7 @@ defineEmits(['change-view', 'open-donate', 'open-settings'])
   flex-direction: column;
   align-items: center;
 }
-.assistant-entry {
+.librarian-entry {
   padding: 0;
   border: 0;
   flex-shrink: 0;

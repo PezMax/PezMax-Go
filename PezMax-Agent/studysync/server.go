@@ -26,6 +26,7 @@ const (
 type Options struct {
 	Enabled               bool
 	DataDir               string
+	DLCDir                string
 	Resolver              assistant.IdentityResolver
 	MaxArtifactBytes      int64
 	UserStorageLimitBytes int64
@@ -34,6 +35,7 @@ type Options struct {
 type Server struct {
 	enabled               bool
 	dataDir               string
+	dlcDir                string
 	resolver              assistant.IdentityResolver
 	maxArtifactBytes      int64
 	userStorageLimitBytes int64
@@ -47,6 +49,9 @@ func NewServer(opts Options) (*Server, error) {
 			return nil, errors.New("studysync: data directory must be an absolute path")
 		}
 	}
+	if opts.DLCDir != "" && !validDLCDirPath(opts.DLCDir) {
+		return nil, errors.New("studysync: DLC directory must be an absolute path without whitespace or control characters")
+	}
 	if opts.MaxArtifactBytes < 0 || opts.UserStorageLimitBytes < 0 {
 		return nil, errors.New("studysync: storage limits must not be negative")
 	}
@@ -58,9 +63,14 @@ func NewServer(opts Options) (*Server, error) {
 	if userLimit == 0 {
 		userLimit = DefaultUserStorageLimitBytes
 	}
+	dlcDir := ""
+	if opts.DLCDir != "" {
+		dlcDir = filepath.Clean(opts.DLCDir)
+	}
 	s := &Server{
 		enabled:               opts.Enabled,
 		dataDir:               filepath.Clean(opts.DataDir),
+		dlcDir:                dlcDir,
 		resolver:              opts.Resolver,
 		maxArtifactBytes:      maxArtifact,
 		userStorageLimitBytes: userLimit,
@@ -148,6 +158,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.routeAPI(w, r, userKey)
+		return
+	}
+	if path == "/v1/dlc" || strings.HasPrefix(path, "/v1/dlc/") {
+		if !s.enabled {
+			writeError(w, http.StatusServiceUnavailable, codeDLCUnavailable, nil)
+			return
+		}
+		userKey, ok := s.authenticate(w, r)
+		if !ok {
+			return
+		}
+		s.serveDLC(w, r, userKey)
 		return
 	}
 	writeError(w, http.StatusNotFound, codeNotFound, nil)
@@ -282,6 +304,13 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request, userKey string
 		}
 		s.handleMemoryRemember(w, r, userKey)
 		return
+	case len(parts) == 4 && parts[2] == "memory" && parts[3] == "markdown":
+		if r.Method != http.MethodPut {
+			writeError(w, http.StatusMethodNotAllowed, codeMethodNotAllowed, nil)
+			return
+		}
+		s.handleMemoryMarkdownPut(w, r, userKey)
+		return
 	case len(parts) == 4 && parts[2] == "memory" && parts[3] == "enabled":
 		if r.Method != http.MethodPut {
 			writeError(w, http.StatusMethodNotAllowed, codeMethodNotAllowed, nil)
@@ -300,11 +329,20 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request, userKey string
 		}
 		return
 	case len(parts) == 4 && parts[2] == "sessions":
-		if r.Method != http.MethodGet {
-			writeError(w, http.StatusMethodNotAllowed, codeMethodNotAllowed, nil)
+		if parts[3] == "order" && r.Method == http.MethodPut {
+			s.handleSessionOrder(w, r, userKey)
 			return
 		}
-		s.handleSessionGet(w, r, userKey, parts[3])
+		switch r.Method {
+		case http.MethodGet:
+			s.handleSessionGet(w, r, userKey, parts[3])
+		case http.MethodPatch:
+			s.handleSessionRename(w, r, userKey, parts[3])
+		case http.MethodDelete:
+			s.handleSessionDelete(w, r, userKey, parts[3])
+		default:
+			writeError(w, http.StatusMethodNotAllowed, codeMethodNotAllowed, nil)
+		}
 		return
 	case len(parts) == 5 && parts[2] == "sessions" && parts[4] == "turns":
 		if r.Method != http.MethodPost {
@@ -332,6 +370,8 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request, userKey string
 			s.handleTurnFinish(w, r, userKey, parts[3], parts[5])
 		case "stop":
 			s.handleTurnStop(w, r, userKey, parts[3], parts[5])
+		case "rewrite":
+			s.handleTurnRewrite(w, r, userKey, parts[3], parts[5])
 		default:
 			writeError(w, http.StatusNotFound, codeNotFound, nil)
 		}

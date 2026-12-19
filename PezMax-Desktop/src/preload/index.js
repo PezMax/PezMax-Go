@@ -27,6 +27,27 @@ if (process.contextIsolated) {
         cancel: (context, requestId) => ipcRenderer.invoke('assistant:cancel', context, { requestId }),
         release: () => ipcRenderer.invoke('assistant:release')
       },
+      dlc: {
+        list: (context) => ipcRenderer.invoke('dlc:list', context),
+        install: (context, id) => ipcRenderer.invoke('dlc:install', context, id),
+        enable: (id) => ipcRenderer.invoke('dlc:enable', id),
+        disable: (id) => ipcRenderer.invoke('dlc:disable', id),
+        uninstall: (id) => ipcRenderer.invoke('dlc:uninstall', id),
+        open: (context, id) => ipcRenderer.invoke('dlc:open', context, id),
+        closeAll: () => ipcRenderer.invoke('dlc:closeAll'),
+        installed: () => ipcRenderer.invoke('dlc:installed'),
+        bridge: (context, method, args, packageId) => ipcRenderer.invoke('dlc:bridge', { context, method, args, packageId }),
+        onHostProgress: (callback) => {
+          const listener = (_event, data) => callback(data)
+          ipcRenderer.on('dlc:assistant-progress', listener)
+          return () => ipcRenderer.removeListener('dlc:assistant-progress', listener)
+        },
+        onOpenResource: (callback) => {
+          const listener = (_event, resource) => callback(resource)
+          ipcRenderer.on('dlc:open-resource', listener)
+          return () => ipcRenderer.removeListener('dlc:open-resource', listener)
+        }
+      },
       callApi: (apiName, ...args) => ipcRenderer.invoke('call-api', apiName, ...args),
       selectFile: () => ipcRenderer.invoke('select-file'),
       uploadFile: (uploadData) => ipcRenderer.invoke('upload-file', uploadData),
