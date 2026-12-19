@@ -1,5 +1,4 @@
--- ============================================================================
--- PezMax 业务表结构：MySQL 8 → PostgreSQL 16 迁移 DDL
+-- =====================================================================-- PezMax 业务表结构：MySQL 8 → PostgreSQL 16 迁移 DDL
 -- 来源：ptmj-platform (1).sql（2026-09-16 完整 dump），10 张 ptmj_* 业务表
 -- 增补：#11~#14 电子书四表（2026-09-28 新增，非源库表；模块规格与文件模块
 --       类似、下载共享 QoS 限速链路），结构对齐 ptmj_file / ptmj_file_download /
@@ -16,8 +15,7 @@
 -- 字段名/怪癖保留：creat_by/creat_time 拼写、ptmj_bookmark_favorite 的
 -- int 类型；书签收藏主键修正为(bookmark_id,user_id)，支持各用户独立收藏。
 -- 脚本幂等：可重复执行（CREATE TABLE IF NOT EXISTS / CREATE INDEX IF NOT EXISTS）。
--- ============================================================================
-
+-- =====================================================================
 -- ---------------------------------------------------------------------------
 -- 1. 平台用户表（桌面端双轨用户体系，密码 BCrypt 原样迁移）
 -- ---------------------------------------------------------------------------
@@ -513,6 +511,77 @@ CREATE INDEX IF NOT EXISTS idx_ebr_user_id     ON ptmj_ebook_report (user_id);
 CREATE INDEX IF NOT EXISTS idx_ebr_result      ON ptmj_ebook_report (result);
 CREATE INDEX IF NOT EXISTS idx_ebr_create_time ON ptmj_ebook_report (create_time);
 
+-- Assistant DLC：新增助手自有表，不修改上面的既有业务表。
+CREATE TABLE IF NOT EXISTS ptmj_assistant_profile (
+    user_id bigint PRIMARY KEY,
+    major varchar(80) NOT NULL DEFAULT '',
+    grade varchar(40) NOT NULL DEFAULT '',
+    subjects text NOT NULL DEFAULT '[]',
+    goal varchar(500) NOT NULL DEFAULT '',
+    preferences text NOT NULL DEFAULT '{}',
+    revision bigint NOT NULL DEFAULT 0,
+    updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS ptmj_assistant_conversation (
+    id varchar(64) PRIMARY KEY,
+    user_id bigint NOT NULL,
+    title varchar(120) NOT NULL DEFAULT '新会话',
+    workspace varchar(80) NOT NULL DEFAULT 'global',
+    state varchar(16) NOT NULL DEFAULT 'idle',
+    version bigint NOT NULL DEFAULT 1,
+    generation bigint NOT NULL DEFAULT 0,
+    last_seq bigint NOT NULL DEFAULT 0,
+    active_request_id varchar(128),
+    active_generation bigint,
+    dsh_session_id varchar(64) NOT NULL DEFAULT '',
+    created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT ck_assistant_conversation_state CHECK (state IN ('idle', 'running', 'archived'))
+);
+ALTER TABLE ptmj_assistant_conversation ADD COLUMN IF NOT EXISTS workspace varchar(80) NOT NULL DEFAULT 'global';
+CREATE INDEX IF NOT EXISTS idx_assistant_conversation_owner
+    ON ptmj_assistant_conversation (user_id, state, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS ptmj_assistant_request (
+    conversation_id varchar(64) NOT NULL,
+    request_id varchar(128) NOT NULL,
+    user_id bigint NOT NULL,
+    input_digest char(64) NOT NULL,
+    generation bigint NOT NULL,
+    accepted_version bigint NOT NULL DEFAULT 0,
+    state varchar(16) NOT NULL DEFAULT 'accepted',
+    created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (conversation_id, request_id),
+    CONSTRAINT ck_assistant_request_state CHECK (state IN ('accepted', 'completed', 'failed', 'stopped'))
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_request_owner
+    ON ptmj_assistant_request (user_id, conversation_id);
+
+CREATE TABLE IF NOT EXISTS ptmj_assistant_event (
+    conversation_id varchar(64) NOT NULL,
+    seq bigint NOT NULL,
+    source_event_id varchar(128) NOT NULL,
+    kind varchar(16) NOT NULL,
+    payload text NOT NULL,
+    generation bigint NOT NULL DEFAULT 0,
+    created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (conversation_id, seq),
+    CONSTRAINT uk_assistant_event_source UNIQUE (conversation_id, source_event_id),
+    CONSTRAINT ck_assistant_event_kind CHECK (kind IN ('message', 'progress', 'turn'))
+);
+
+CREATE TABLE IF NOT EXISTS ptmj_assistant_model (
+    user_id bigint PRIMARY KEY,
+    base_url varchar(512) NOT NULL DEFAULT '',
+    model varchar(128) NOT NULL DEFAULT '',
+    api_key_ciphertext text,
+    api_key_nonce varchar(64),
+    remember boolean NOT NULL DEFAULT FALSE,
+    major_preference varchar(80) NOT NULL DEFAULT '',
+    grade_preference varchar(40) NOT NULL DEFAULT '',
+    updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 -- ---------------------------------------------------------------------------
 -- 15. 手写笔记页表（2026-12-18 新增；账号私有，一用户×一文档×一页一行。
 --     content 为带版本号的桌面端 JSON；服务端只校验版本和字节上限，不解析

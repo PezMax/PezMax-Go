@@ -24,30 +24,34 @@ const (
 )
 
 type Store struct {
-	conn           db.Connection
-	configMu       sync.Mutex
-	menuMutationMu sync.Mutex
-	datumStateMu   sync.Mutex
-	auth           *authService
-	security       *securityService
-	clientIP       *clientIPResolver
-	datum          *datumIdentity
+	conn            db.Connection
+	configMu        sync.Mutex
+	menuMutationMu  sync.Mutex
+	datumStateMu    sync.Mutex
+	auth            *authService
+	security        *securityService
+	clientIP        *clientIPResolver
+	datum           *datumIdentity
+	audit           *businessAuditRecorder
+	jobs            *jobs.Manager
+	loginLogs       *loginlogs.Manager
+	monitor         *monitor.Manager
+	loadRank        *loadrank.Sampler
+	datumConverter  *convert.Converter
+	converterOnce   sync.Once
+	assistantCore   assistantBackend
+	assistantRunner assistantRunner
+	assistantClose  func()
+}
+
+type Runtime struct {
 	audit          *businessAuditRecorder
 	jobs           *jobs.Manager
 	loginLogs      *loginlogs.Manager
 	monitor        *monitor.Manager
 	loadRank       *loadrank.Sampler
-	datumConverter *convert.Converter
-	converterOnce  sync.Once
-}
-
-type Runtime struct {
-	audit       *businessAuditRecorder
-	jobs        *jobs.Manager
-	loginLogs   *loginlogs.Manager
-	monitor     *monitor.Manager
-	loadRank    *loadrank.Sampler
-	datumStates *datumStateWarmer
+	datumStates    *datumStateWarmer
+	assistantClose func()
 }
 
 func (r *Runtime) Close() {
@@ -65,6 +69,9 @@ func (r *Runtime) Close() {
 	}
 	if r.loadRank != nil {
 		r.loadRank.Close()
+	}
+	if r.assistantClose != nil {
+		r.assistantClose()
 	}
 	if r.jobs != nil {
 		r.jobs.Close()
@@ -91,11 +98,15 @@ func Register(r *gin.Engine, conn db.Connection) (*Runtime, error) {
 	}
 	s.security = newSecurityService(s.auth)
 	s.datum = newDatumIdentity(s.auth.keyPrefix+":datum", s.auth.redis, datumSessionTTL())
-	// Business tables heal at startup so the datum handlers (and any
-	// migrated database) always find the fifteen ptmj_* tables ready.
+	// Business tables are independent from the assistant's private service
+	// database. Production must not create assistant tables on its own DB.
 	if err := datum.EnsureSchema(s.conn); err != nil {
 		return nil, fmt.Errorf("初始化 datum 业务表失败: %w", err)
 	}
+	core, runner, closeAssistant := newAssistantServiceGateway(assistantEnabled())
+	s.assistantCore = core
+	s.assistantRunner = runner
+	s.assistantClose = closeAssistant
 	if err := s.syncDefaultPermissions(); err != nil {
 		return nil, fmt.Errorf("同步默认权限失败: %w", err)
 	}
@@ -175,6 +186,7 @@ func Register(r *gin.Engine, conn db.Connection) (*Runtime, error) {
 	return &Runtime{
 		audit: s.audit, jobs: manager, loginLogs: loginLogManager,
 		monitor: monitorManager, loadRank: loadRankSampler, datumStates: datumStates,
+		assistantClose: s.assistantClose,
 	}, nil
 }
 

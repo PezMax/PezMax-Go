@@ -140,6 +140,18 @@ func TestEnsureSchemaCreatesAllTablesIdempotently(t *testing.T) {
 	}
 }
 
+func TestBusinessSchemaDoesNotCreateAssistantTables(t *testing.T) {
+	conn := newScriptedConn()
+	if err := EnsureSchema(conn); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+	for _, statement := range conn.executed {
+		if strings.Contains(statement, "ptmj_assistant_") || strings.Contains(statement, "CREATE TABLE IF NOT EXISTS assistant_owner") {
+			t.Fatalf("production business migration includes assistant-private tables")
+		}
+	}
+}
+
 func TestEnsureSchemaRequiresConnection(t *testing.T) {
 	if err := EnsureSchema(nil); err == nil {
 		t.Fatal("nil connection should fail")
