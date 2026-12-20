@@ -9,7 +9,11 @@ function redact(value, secrets) {
     return value
   }
   if (Array.isArray(value)) return value.map(item => redact(item, secrets))
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redact(item, secrets)]))
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+      // Binary document bytes from the trusted local generator are base64, not
+      // model text; skipping them prevents accidental corruption of the file.
+      key, key === 'base64' && typeof item === 'string' ? item : redact(item, secrets)
+    ]))
   return value
 }
 
@@ -135,6 +139,20 @@ export function createAssistantService({ readConfig, writeConfig, encryption, ru
       requests.delete(requestId)
     }
   }
+  // Raw local RAG for the embedded Librarian only. It uses the same on-device
+  // corpus and verified-answer graph as the old knowledge task; callers cannot
+  // select the platform corpus or supply storage paths, owner or provider.
+  async function runLocalRag(scope, input, owner, onProgress) {
+    if (!input || typeof input !== 'object' || !['list', 'import', 'delete', 'search', 'ask'].includes(input.action)) {
+      throw new Error('不支持的本地资料操作')
+    }
+    const request = { action: input.action, library: 'local', mode: 'keyword' }
+    if (['search', 'ask'].includes(input.action)) {
+      request.query = { question: input.question, documentIds: input.documentIds ?? [], mode: 'keyword' }
+    }
+    if (input.action === 'delete') request.documentId = input.documentId
+    return runKnowledge(scope, { requestId: input.requestId, task: 'knowledge', knowledge: request }, owner, onProgress)
+  }
   async function run(scope, input, owner, onProgress) {
     if (input?.task === 'knowledge') return runKnowledge(scope, input, owner, onProgress)
     const current = profile(scope)
@@ -177,5 +195,5 @@ export function createAssistantService({ readConfig, writeConfig, encryption, ru
       requests.delete(requestId)
     }
   }
-  return { publicConfig, save, saveEmbedding, clearEmbedding, clear, run, cancel, cancelOwner, forget }
+  return { publicConfig, save, saveEmbedding, clearEmbedding, clear, run, runLocalRag, cancel, cancelOwner, forget }
 }

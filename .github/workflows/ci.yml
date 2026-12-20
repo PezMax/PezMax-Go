@@ -32,8 +32,24 @@ jobs:
       - run: go test ./internal/kadmin/...
       - run: go build -o /tmp/pezmax-kadmin .
 
+  cli-and-skill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: PezMax-CLI
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: PezMax-CLI/go.mod
+          cache-dependency-path: PezMax-CLI/go.sum
+      - run: go test ./... -count=1
+      - run: go vet ./...
+      - run: go build -o /tmp/pezmax ./cmd/pezmax
+
   integration:
-    name: integration (postgres+redis+minio)
+    name: integration (postgres+redis)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -50,36 +66,16 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
-      redis:
-        image: bitnami/redis:7.2
-        env:
-          REDIS_PASSWORD: ci-only
-          REDIS_DISABLE_COMMANDS: FLUSHDB,FLUSHALL
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli -a ci-only ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
-      minio:
-        image: minio/minio:latest
-        env:
-          MINIO_ROOT_USER: pezmax
-          MINIO_ROOT_PASSWORD: pezmax123
-        ports:
-          - 9000:9000
-        options: >-
-          --health-cmd "curl -f http://localhost:9000/minio/health/live"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: k_admin/go.mod
           cache-dependency-path: k_admin/go.sum
+      # Bitnami's Docker Hub Redis tags were removed; use the official image
+      # and pass --requirepass explicitly instead of a passwordless service.
+      - name: Start password-protected Redis
+        run: docker run -d --name ci-redis -p 6379:6379 redis:7.2 redis-server --requirepass ci-only
       - name: Install PostgreSQL client
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
       - name: Load schema into CI database
@@ -106,7 +102,13 @@ jobs:
           KADMIN_REDIS_DB=0
           KADMIN_JWT_SECRET=ci-only-jwt-secret-at-least-32-bytes
           KADMIN_MINIO_ENABLED=false
+          KADMIN_SYSTEM_CONFIG_PATH=/tmp/pezmax-ci-system-config.json
           EOF
+      - name: Disable console captcha for the scripted integration login
+        working-directory: k_admin
+        run: >-
+          sed 's/"security.captcha_enabled": "true"/"security.captcha_enabled": "false"/'
+          data/system_config.json > /tmp/pezmax-ci-system-config.json
       - name: Build backend
         working-directory: k_admin
         run: go build -o /tmp/pezmax-kadmin-ci .
@@ -117,8 +119,11 @@ jobs:
           PID=$!
           trap 'kill $PID 2>/dev/null || true' EXIT
           ready=0
-          for i in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:9033/admin >/dev/null 2>&1; then ready=1; break; fi
+          for i in $(seq 1 90); do
+            # Any HTTP response means the listener is ready; /admin may redirect
+            # or be unavailable when the old admin UI is disabled. Do not let a
+            # proxy intercept loopback readiness checks.
+            if curl --noproxy '*' -sS -o /dev/null http://127.0.0.1:9033/ 2>/dev/null; then ready=1; break; fi
             sleep 1
           done
           if [ "$ready" != "1" ]; then
@@ -183,7 +188,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: bash -n deploy/cd/deploy-luminous.sh deploy/tests/test-edge-egress.sh
       - run: docker compose --profile app --profile edge config --quiet
-      - run: docker build -t pezmax-go-kadmin:ci -f k_admin/Dockerfile.app k_admin
+      - run: docker build -t pezmax-go-kadmin:ci -f k_admin/Dockerfile.app .
       - run: docker build -t pezmax-go-admin-web:ci -f k_admin/admin-web/Dockerfile k_admin/admin-web
       - run: docker build -t pezmax-go-edge:ci -f deploy/Dockerfile.edge deploy
       - run: docker pull nginx:1.27-alpine
