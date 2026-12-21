@@ -5221,6 +5221,216 @@ paths:
       summary: 被举报文件复审（approve=举报不属实恢复上架，reject=举报属实下架）
       tags:
       - 文件审核
+  /exam-file-audit/bookmark/approve:
+    post:
+      parameters:
+      - description: '{\'
+        in: body
+        name: payload
+        required: true
+        schema:
+          type: object
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: object
+        "400":
+          description: Bad Request
+          schema:
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            type: object
+      security:
+      - BearerAuth: []
+      summary: 多选批量通过待审核书签（0→1）
+      tags:
+      - 文件审核
+  /exam-file-audit/bookmark/approve-user:
+    post:
+      parameters:
+      - description: '{\'
+        in: body
+        name: payload
+        required: true
+        schema:
+          type: object
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: object
+        "400":
+          description: Bad Request
+          schema:
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            type: object
+      security:
+      - BearerAuth: []
+      summary: 单个用户的全部待审核书签一键通过
+      tags:
+      - 文件审核
+  /exam-file-audit/bookmark/audit:
+    post:
+      parameters:
+      - description: '{\'
+        in: body
+        name: payload
+        required: true
+        schema:
+          type: object
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: object
+        "400":
+          description: Bad Request
+          schema:
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            type: object
+      security:
+      - BearerAuth: []
+      summary: 被举报书签复审（approve=举报不属实恢复上架，reject=举报属实下架）
+      tags:
+      - 文件审核
+  /exam-file-audit/bookmark/pending:
+    get:
+      parameters:
+      - description: 页码
+        in: query
+        name: page
+        type: integer
+      - description: 每页数量
+        in: query
+        name: pageSize
+        type: integer
+      - description: 标题、网址或描述关键词
+        in: query
+        name: keyword
+        type: string
+      - description: 上传用户（ID 或用户名）
+        in: query
+        name: user
+        type: string
+      - description: 上传用户 ID（精确）
+        in: query
+        name: userId
+        type: integer
+      - description: 资源类型
+        in: query
+        name: resourceType
+        type: string
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            type: object
+      security:
+      - BearerAuth: []
+      summary: 待审核书签队列
+      tags:
+      - 文件审核
+  /exam-file-audit/bookmark/reject:
+    post:
+      parameters:
+      - description: '{\'
+        in: body
+        name: payload
+        required: true
+        schema:
+          type: object
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: object
+        "400":
+          description: Bad Request
+          schema:
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            type: object
+        "404":
+          description: Not Found
+          schema:
+            type: object
+      security:
+      - BearerAuth: []
+      summary: 拒绝待审核书签（0→2，原因必填并通知用户）
+      tags:
+      - 文件审核
+  /exam-file-audit/bookmark/reported:
+    get:
+      parameters:
+      - description: 页码
+        in: query
+        name: page
+        type: integer
+      - description: 每页数量
+        in: query
+        name: pageSize
+        type: integer
+      - description: 标题、网址或举报原因关键词
+        in: query
+        name: keyword
+        type: string
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            type: object
+        "403":
+          description: Forbidden
+          schema:
+            type: object
+      security:
+      - BearerAuth: []
+      summary: 被举报书签复审队列（联查最新待处理举报）
+      tags:
+      - 文件审核
   /exam-file-audit/pending:
     get:
       parameters:
