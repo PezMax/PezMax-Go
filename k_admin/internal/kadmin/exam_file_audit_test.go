@@ -52,6 +52,13 @@ func newExamAuditEngine(t *testing.T, store *Store, adminID int64) *gin.Engine {
 	group.POST("/approve-user", store.examFileAuditApproveUser)
 	group.POST("/reject", store.examFileAuditReject)
 	group.POST("/audit", store.examFileAuditReview)
+	bookmark := group.Group("/bookmark")
+	bookmark.GET("/pending", store.examBookmarkAuditPending)
+	bookmark.GET("/reported", store.examBookmarkAuditReported)
+	bookmark.POST("/approve", store.examBookmarkAuditApprove)
+	bookmark.POST("/approve-user", store.examBookmarkAuditApproveUser)
+	bookmark.POST("/reject", store.examBookmarkAuditReject)
+	bookmark.POST("/audit", store.examBookmarkAuditReview)
 	return engine
 }
 
@@ -745,6 +752,10 @@ func TestExamFileAuditBusinessAuditDescriptors(t *testing.T) {
 		{"/api/exam-file-audit/approve", "approve"},
 		{"/api/exam-file-audit/approve-user", "approve-user"},
 		{"/api/exam-file-audit/reject", "reject"},
+		{"/api/exam-file-audit/bookmark/audit", "bookmark-audit"},
+		{"/api/exam-file-audit/bookmark/approve", "bookmark-approve"},
+		{"/api/exam-file-audit/bookmark/approve-user", "bookmark-approve-user"},
+		{"/api/exam-file-audit/bookmark/reject", "bookmark-reject"},
 	} {
 		descriptor, ok := describeBusinessMutation(http.MethodPost, testCase.path)
 		if !ok {
@@ -756,6 +767,15 @@ func TestExamFileAuditBusinessAuditDescriptors(t *testing.T) {
 	}
 	if _, ok := describeBusinessMutation(http.MethodGet, "/api/exam-file-audit/pending"); ok {
 		t.Fatal("GET pending must not be audited")
+	}
+	if _, ok := describeBusinessMutation(http.MethodGet, "/api/exam-file-audit/bookmark/pending"); ok {
+		t.Fatal("GET bookmark pending must not be audited")
+	}
+	if _, ok := describeBusinessMutation(http.MethodGet, "/api/exam-file-audit/bookmark/reported"); ok {
+		t.Fatal("GET bookmark reported must not be audited")
+	}
+	if _, ok := describeBusinessMutation(http.MethodPost, "/api/exam-file-audit/bookmark/unknown"); ok {
+		t.Fatal("unknown bookmark mutation must not be audited")
 	}
 }
 
@@ -848,6 +868,12 @@ func TestExamFileAuditRoutesRequireAuth(t *testing.T) {
 		{http.MethodPost, "/api/exam-file-audit/approve-user"},
 		{http.MethodPost, "/api/exam-file-audit/reject"},
 		{http.MethodPost, "/api/exam-file-audit/audit"},
+		{http.MethodGet, "/api/exam-file-audit/bookmark/pending"},
+		{http.MethodGet, "/api/exam-file-audit/bookmark/reported"},
+		{http.MethodPost, "/api/exam-file-audit/bookmark/approve"},
+		{http.MethodPost, "/api/exam-file-audit/bookmark/approve-user"},
+		{http.MethodPost, "/api/exam-file-audit/bookmark/reject"},
+		{http.MethodPost, "/api/exam-file-audit/bookmark/audit"},
 	} {
 		recorder := datumJSON(t, engine, testCase.method, testCase.path, "", nil)
 		if recorder.Code != http.StatusUnauthorized {
@@ -873,6 +899,8 @@ func TestExamFileAuditQueuesRejectExtremePagination(t *testing.T) {
 		"/exam-file-audit/reported?page=9223372036854775807&pageSize=100",
 		"/exam-file-audit/pending?kind=ebook&page=9223372036854775807&pageSize=100",
 		"/exam-file-audit/reported?kind=ebook&page=9223372036854775807&pageSize=100",
+		"/exam-file-audit/bookmark/pending?page=9223372036854775807&pageSize=100",
+		"/exam-file-audit/bookmark/reported?page=9223372036854775807&pageSize=100",
 	} {
 		recorder := datumJSON(t, engine, http.MethodGet, path, "", nil)
 		if recorder.Code != http.StatusBadRequest {
@@ -893,6 +921,8 @@ func TestExamFileAuditQueuesHideDatabaseErrors(t *testing.T) {
 		"/exam-file-audit/reported?page=1&pageSize=20",
 		"/exam-file-audit/pending?kind=ebook&page=1&pageSize=20",
 		"/exam-file-audit/reported?kind=ebook&page=1&pageSize=20",
+		"/exam-file-audit/bookmark/pending?page=1&pageSize=20",
+		"/exam-file-audit/bookmark/reported?page=1&pageSize=20",
 	} {
 		recorder := datumJSON(t, engine, http.MethodGet, path, "", nil)
 		if recorder.Code != http.StatusInternalServerError {
@@ -900,6 +930,41 @@ func TestExamFileAuditQueuesHideDatabaseErrors(t *testing.T) {
 		}
 		if body := recorder.Body.String(); strings.Contains(body, "pq:") || strings.Contains(body, "OFFSET") || strings.Contains(body, "negative") {
 			t.Fatalf("%s leaks database error: %s", path, body)
+		}
+	}
+}
+
+// 「通过该用户全部」按钮先以 pageSize=1&userId= 查询待审数量用于确认文案。
+// userId 必须是上传者精确过滤，而不是被忽略后返回全局待审总数。
+func TestExamAuditPendingCountByUserFilter(t *testing.T) {
+	store, db := newDatumAuthStore(t, nil)
+	seedDatumUser(t, db, "alice", "secret5", "1", false)
+	seedDatumUser(t, db, "bob", "secret5", "1", false)
+	aliceID, bobID := db.seedUserID("alice"), db.seedUserID("bob")
+	seedAuditFile(db, 8801, aliceID, "alice待审1.pdf", 0, 1, "alice")
+	seedAuditFile(db, 8802, aliceID, "alice待审2.pdf", 0, 1, "alice")
+	seedAuditFile(db, 8803, bobID, "bob待审.pdf", 0, 1, "bob")
+	seedAuditFile(db, 8804, bobID, "bob已通过.pdf", 1, 1, "bob")
+	seedAuditEbook(db, 8811, aliceID, "alice待审电子书", 0, 1, "alice")
+	seedAuditEbook(db, 8812, bobID, "bob待审电子书1", 0, 1, "bob")
+	seedAuditEbook(db, 8813, bobID, "bob待审电子书2", 0, 1, "bob")
+	engine := newExamAuditEngine(t, store, 1)
+
+	for _, testCase := range []struct {
+		path  string
+		total int64
+		id    int64
+	}{
+		{"/exam-file-audit/pending?page=1&pageSize=1&userId=" + toDatumString(bobID), 1, 8803},
+		{"/exam-file-audit/pending?kind=ebook&page=1&pageSize=1&userId=" + toDatumString(bobID), 2, 8813},
+	} {
+		data := examAuditData(t, datumJSON(t, engine, http.MethodGet, testCase.path, "", nil))
+		items := examAuditItems(t, data)
+		if total := toDatumInt64(data["total"]); total != testCase.total {
+			t.Fatalf("%s total = %d, want %d (must only count that uploader's pending rows)", testCase.path, total, testCase.total)
+		}
+		if len(items) != 1 || toDatumInt64(items[0].(map[string]interface{})["fileId"]) != testCase.id {
+			t.Fatalf("%s items = %v, want only %d", testCase.path, items, testCase.id)
 		}
 	}
 }

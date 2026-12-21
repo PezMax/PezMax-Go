@@ -50,12 +50,23 @@ func registerDatumBusinessAuditResolver() {
 	// /api/exam-file-audit/* 的批量审核与复审同样入操作审计：复用同一
 	// registry，响应体（复审含 bannedUserId）作为 after 快照。
 	businessAuditRegistry["exam-file-audit"] = func(method string, parts []string) (businessAuditDescriptor, bool) {
-		if method != http.MethodPost || len(parts) != 2 {
+		if method != http.MethodPost {
 			return businessAuditDescriptor{}, false
 		}
-		switch parts[1] {
-		case "approve", "approve-user", "reject", "audit":
-			return businessAuditDescriptor{Action: parts[1], Resource: "exam-file-audit", ResourceID: parts[1]}, true
+		if len(parts) == 2 {
+			switch parts[1] {
+			case "approve", "approve-user", "reject", "audit":
+				return businessAuditDescriptor{Action: parts[1], Resource: "exam-file-audit", ResourceID: parts[1]}, true
+			}
+		}
+		// 书签域的写操作单独带 bookmark- 动作前缀，与试卷/电子书的同名动作
+		// 可区分；请求体里的审核原因、响应里的 bookmarkId / bannedUserId
+		// 由统一业务审计中间件写入 input/after。
+		if len(parts) == 3 && parts[1] == "bookmark" {
+			switch parts[2] {
+			case "approve", "approve-user", "reject", "audit":
+				return businessAuditDescriptor{Action: "bookmark-" + parts[2], Resource: "exam-file-audit", ResourceID: parts[2]}, true
+			}
 		}
 		return businessAuditDescriptor{}, false
 	}

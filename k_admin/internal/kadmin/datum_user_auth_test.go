@@ -374,6 +374,21 @@ func (f *fakeDatumDB) Query(query string, args ...interface{}) ([]map[string]int
 			rows = append(rows, row)
 		}
 		return rows, nil
+	case strings.Contains(query, "FROM ptmj_bookmark b") && strings.Contains(query, "b.status = 0"):
+		// 书签审核待审队列：b.status=0、未软删，支持关键词/资源类型/上传者过滤与分页。
+		rows := f.matchExamBookmarkAuditPending(query, args)
+		if strings.Contains(query, "count(*)") {
+			return []map[string]interface{}{{"count": int64(len(rows))}}, nil
+		}
+		return paginateExamRows(query, args, rows), nil
+	case strings.Contains(query, "FROM ptmj_bookmark b") && strings.Contains(query, "b.status = 3"):
+		// 书签审核被举报队列：b.status=3 且存在 pending 举报，联查最新一条。
+		// 必须排在通用 bookmark_report 联表分支之前，避免被当作桌面端“我的举报”查询。
+		rows := f.matchExamBookmarkAuditReported(query, args)
+		if strings.Contains(query, "count(*)") {
+			return []map[string]interface{}{{"count": int64(len(rows))}}, nil
+		}
+		return paginateExamRows(query, args, rows), nil
 	case strings.Contains(query, "FROM ptmj_bookmark_report WHERE report_id = ?"):
 		for _, report := range f.bookmarkReports {
 			if report["report_id"] == toDatumInt64(args[0]) {
@@ -1339,6 +1354,52 @@ func (f *fakeDatumDB) Exec(query string, args ...interface{}) (sql.Result, error
 				file["reviewer"] = toDatumString(args[1])
 			}
 		}
+	case strings.Contains(query, "UPDATE ptmj_bookmark SET status = 1") && strings.Contains(query, "id IN"):
+		// 书签审核批量通过：args=(reviewer, id...)；仅 0→1 且未软删。
+		reviewer := toDatumString(args[0])
+		affected := int64(0)
+		for _, bookmark := range f.bookmarks {
+			if toDatumInt64(bookmark["status"]) != 0 || toDatumInt64(bookmark["del_flag"]) != 0 {
+				continue
+			}
+			for _, id := range args[1:] {
+				if toDatumInt64(bookmark["id"]) == toDatumInt64(id) {
+					bookmark["status"] = int64(1)
+					bookmark["update_by"] = reviewer
+					affected++
+					break
+				}
+			}
+		}
+		return fakeDatumResult{rows: affected}, nil
+	case strings.Contains(query, "UPDATE ptmj_bookmark SET status = 1") && strings.Contains(query, "WHERE user_id = ? AND status = 0"):
+		// 书签审核按用户一键通过：args=(reviewer, user_id)；仅该用户 0→1。
+		reviewer := toDatumString(args[0])
+		userID := toDatumInt64(args[1])
+		affected := int64(0)
+		for _, bookmark := range f.bookmarks {
+			if toDatumInt64(bookmark["user_id"]) == userID && toDatumInt64(bookmark["status"]) == 0 && toDatumInt64(bookmark["del_flag"]) == 0 {
+				bookmark["status"] = int64(1)
+				bookmark["update_by"] = reviewer
+				affected++
+			}
+		}
+		return fakeDatumResult{rows: affected}, nil
+	case strings.Contains(query, "UPDATE ptmj_bookmark SET status = ?") && strings.Contains(query, "update_by = ?"):
+		// 书签审核单条状态迁移：args=(to, reviewer, id, from)，带原状态与未删除守卫。
+		to := toDatumInt64(args[0])
+		reviewer := toDatumString(args[1])
+		id := toDatumInt64(args[2])
+		from := toDatumInt64(args[3])
+		affected := int64(0)
+		for _, bookmark := range f.bookmarks {
+			if toDatumInt64(bookmark["id"]) == id && toDatumInt64(bookmark["status"]) == from && toDatumInt64(bookmark["del_flag"]) == 0 {
+				bookmark["status"] = to
+				bookmark["update_by"] = reviewer
+				affected++
+			}
+		}
+		return fakeDatumResult{rows: affected}, nil
 	case strings.Contains(query, "UPDATE ptmj_bookmark SET status"):
 		for _, bookmark := range f.bookmarks {
 			if bookmarkID, ok := bookmark["id"]; ok && bookmarkID == toDatumInt64(args[1]) {
@@ -1447,13 +1508,17 @@ func (f *fakeDatumDB) userNameByID(userID int64) string {
 func (f *fakeDatumDB) matchExamPendingFiles(query string, args []interface{}) []map[string]interface{} {
 	idx := 0
 	var nameLike, userIDText, createByLike, userNameLike string
-	var fileType int64
+	var fileType, exactUserID int64
 	if strings.Contains(query, "f.file_name ILIKE ?") && !strings.Contains(query, "rp.report_reason") {
 		nameLike = strings.Trim(toDatumString(args[idx]), "%")
 		idx++
 	}
 	if strings.Contains(query, "f.file_type = ?") {
 		fileType = toDatumInt64(args[idx])
+		idx++
+	}
+	if strings.Contains(query, "AND f.user_id = ?") {
+		exactUserID = toDatumInt64(args[idx])
 		idx++
 	}
 	if strings.Contains(query, "CAST(f.user_id AS TEXT) = ?") {
@@ -1471,6 +1536,9 @@ func (f *fakeDatumDB) matchExamPendingFiles(query string, args []interface{}) []
 			continue
 		}
 		if fileType > 0 && toDatumInt64(file["file_type"]) != fileType {
+			continue
+		}
+		if exactUserID > 0 && toDatumInt64(file["user_id"]) != exactUserID {
 			continue
 		}
 		if userIDText != "" {
@@ -1567,13 +1635,17 @@ func paginateFakeRows(rows []map[string]interface{}, offset, size int64) []map[s
 func (f *fakeDatumDB) matchEbookAuditPending(query string, args []interface{}) []map[string]interface{} {
 	idx := 0
 	var nameLike, userIDText, createByLike, userNameLike string
-	var ebookType int64
+	var ebookType, exactUserID int64
 	if strings.Contains(query, "e.ebook_name ILIKE ?") && !strings.Contains(query, "rp.report_reason") {
 		nameLike = strings.Trim(toDatumString(args[idx]), "%")
 		idx++
 	}
 	if strings.Contains(query, "e.ebook_type = ?") {
 		ebookType = toDatumInt64(args[idx])
+		idx++
+	}
+	if strings.Contains(query, "AND e.user_id = ?") {
+		exactUserID = toDatumInt64(args[idx])
 		idx++
 	}
 	if strings.Contains(query, "CAST(e.user_id AS TEXT) = ?") {
@@ -1591,6 +1663,9 @@ func (f *fakeDatumDB) matchEbookAuditPending(query string, args []interface{}) [
 			continue
 		}
 		if ebookType > 0 && toDatumInt64(ebook["ebook_type"]) != ebookType {
+			continue
+		}
+		if exactUserID > 0 && toDatumInt64(ebook["user_id"]) != exactUserID {
 			continue
 		}
 		if userIDText != "" {

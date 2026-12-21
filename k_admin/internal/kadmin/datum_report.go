@@ -753,10 +753,6 @@ func (s *Store) datumBookmarkReportAudit(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "审核结果不正确：1-属实 2-不属实")
 		return
 	}
-	reviewer := "admin"
-	if vbenUserID := c.GetString("vben_user_id"); vbenUserID != "" {
-		reviewer = "admin:" + vbenUserID
-	}
 	repo := datum.NewBookmarkReportRepo(s.conn)
 	report, found, err := repo.FindByID(reportID)
 	if err != nil {
@@ -771,18 +767,28 @@ func (s *Store) datumBookmarkReportAudit(c *gin.Context) {
 		fail(c, http.StatusConflict, "举报已审核，不能重复审核")
 		return
 	}
-	if err := repo.SetResult(reportID, result, reviewer, strings.TrimSpace(req.Remark)); err != nil {
-		if errors.Is(err, datum.ErrNotFound) {
-			fail(c, http.StatusConflict, "举报已审核，不能重复审核")
+	// R1 起旧入口与新工作台共用 examBookmarkAuditApplyReview：result=1 属实
+	// 对应下架（status=2），result=2 不属实对应恢复（status=1），并结清该书签
+	// 的全部待处理举报。旧调用方可继续省略 remark，使用结论生成审计原因。
+	decision := "approve"
+	reason := "审核结论：举报不属实，书签恢复上架"
+	if result == "1" {
+		decision = "reject"
+		reason = "审核结论：举报属实，书签已下架"
+	}
+	if remark := strings.TrimSpace(req.Remark); remark != "" {
+		reason = remark
+	}
+	_, status, message := s.examBookmarkAuditApplyReview(c, report.BookmarkID, decision, reason, false)
+	if status != http.StatusOK {
+		if status == http.StatusNotFound {
+			// 初次读取时举报仍 pending；更新前被其他审核员抢先结案时返回冲突。
+			fail(c, http.StatusConflict, "举报已审核或书签状态已变化，不能重复审核")
 			return
 		}
-		fail(c, http.StatusInternalServerError, "审核失败")
+		fail(c, status, message)
 		return
 	}
-	if result == "1" {
-		_ = datum.NewBookmarkRepo(s.conn).SetStatus(report.BookmarkID, 3)
-	} else {
-		restoreDatumBookmarkIfNoPending(s, report.BookmarkID)
-	}
+	// 保留旧入口的应答形状，新工作台使用 /exam-file-audit/bookmark/audit。
 	success(c, gin.H{"reportId": reportID, "result": result})
 }

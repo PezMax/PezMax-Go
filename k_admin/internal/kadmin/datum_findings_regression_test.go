@@ -469,10 +469,11 @@ func ctxReportsByID(db *fakeDatumDB, reportID int64) []map[string]interface{} {
 	return rows
 }
 
-// #22/#23: bookmark reports share the same pending-only state machine:
-// submit sets status=3 (anonymous invisible), audit/delete are pending-only,
-// restore only when no other pending report remains, and closed history allows
-// a fresh report.
+// #22/#23 + R1：书签举报的提交/删除仍只允许 pending；审核入口（旧
+// /datum/bookmarkReport/audit 与新工作台 /exam-file-audit/bookmark/audit）
+// 共用同一复审状态机：属实 -> 下架 status=2 并结清全部 pending 为 result=1，
+// 不属实 -> 恢复 status=1 并结清全部 pending 为 result=2。旧入口兼容可省略
+// remark 的请求体，使用结论生成审计原因，但状态与通知语义不再分叉。
 func TestDatumBookmarkReportStateMachineRegressions(t *testing.T) {
 	store, db, engine, bobToken, _, bobID, _ := seedReportFixture(t)
 	seedDatumUser(t, db, "charlie", "secret5", "1", false)
@@ -528,49 +529,77 @@ func TestDatumBookmarkReportStateMachineRegressions(t *testing.T) {
 		t.Fatalf("duplicate pending bookmark report = %d body %s", response.Code, response.Body.String())
 	}
 
-	// 多举报人：先结案一条不恢复，最后一条结案才恢复 status=1。
+	// 多举报人：一次复审结清该书签全部 pending，书签下架为 2，只发一条 type-4 通知。
 	charlieReportID := reportBookmark(charlieToken, charlieID, 55)
 	if response := audit(bobReportID, "1"); response.Code != http.StatusOK {
 		t.Fatalf("audit bookmark report = %d body %s", response.Code, response.Body.String())
 	}
-	if len(db.notifications) != 0 {
-		t.Fatalf("bookmark audit must not create notifications: %v", db.notifications)
+	if toDatumInt64(db.bookmarks[55]["status"]) != 2 {
+		t.Fatalf("confirmed bookmark must be taken down (status=2), got %v", db.bookmarks[55]["status"])
 	}
-	if toDatumInt64(db.bookmarks[55]["status"]) != 3 {
-		t.Fatalf("bookmark restored while charlie pending: %v", db.bookmarks[55]["status"])
+	for _, reportID := range []string{bobReportID, charlieReportID} {
+		if result := toDatumString(examBookmarkAuditReportByID(t, db, toDatumInt64(reportID))["result"]); result != "1" {
+			t.Fatalf("pending bookmark report %s result = %q, want confirmed 1", reportID, result)
+		}
+	}
+	if len(db.notifications) != 1 || toDatumString(db.notifications[0]["notify_type"]) != "4" ||
+		toDatumInt64(db.notifications[0]["upload_user_id"]) != 7 ||
+		toDatumInt64(db.notifications[0]["material_id"]) != 55+examBookmarkAuditMaterialIDOffset {
+		t.Fatalf("confirmed bookmark audit must notify uploader once: %v", db.notifications)
 	}
 	if response := audit(bobReportID, "2"); response.Code != http.StatusConflict {
 		t.Fatalf("re-audit closed bookmark report = %d body %s", response.Code, response.Body.String())
 	}
-	if response := audit(charlieReportID, "2"); response.Code != http.StatusOK {
-		t.Fatalf("audit charlie bookmark report = %d body %s", response.Code, response.Body.String())
-	}
-	if toDatumInt64(db.bookmarks[55]["status"]) != 1 {
-		t.Fatalf("bookmark restored after last pending = %v", db.bookmarks[55]["status"])
+	if response := audit(charlieReportID, "2"); response.Code != http.StatusConflict {
+		t.Fatalf("re-audit sibling closed report = %d body %s", response.Code, response.Body.String())
 	}
 	if response := datumJSON(t, engine, http.MethodDelete, "/datum/bookmarkReport/"+bobReportID, bobToken, nil); response.Code != http.StatusNotFound {
 		t.Fatalf("delete closed bookmark report = %d body %s", response.Code, response.Body.String())
 	}
+	if response := datumJSON(t, engine, http.MethodPost, "/datum/bookmarkReport", bobToken, map[string]interface{}{
+		"bookmarkId": int64(55), "userId": bobID, "reason": "下架后再次举报",
+	}); response.Code != http.StatusNotFound {
+		t.Fatalf("taken-down bookmark must not be reportable again, got %d body %s", response.Code, response.Body.String())
+	}
 
-	// 删除 pending 恢复上架。
+	// 不属实：同样一次结清全部 pending，书签恢复上架为 1，且不发通知。
+	db.notifications = nil
+	firstDismissed := reportBookmark(bobToken, bobID, 56)
+	secondDismissed := reportBookmark(charlieToken, charlieID, 56)
+	if response := audit(firstDismissed, "2"); response.Code != http.StatusOK {
+		t.Fatalf("dismiss bookmark report = %d body %s", response.Code, response.Body.String())
+	}
+	if toDatumInt64(db.bookmarks[56]["status"]) != 1 {
+		t.Fatalf("not-guilty bookmark must restore to status=1, got %v", db.bookmarks[56]["status"])
+	}
+	for _, reportID := range []string{firstDismissed, secondDismissed} {
+		if result := toDatumString(examBookmarkAuditReportByID(t, db, toDatumInt64(reportID))["result"]); result != "2" {
+			t.Fatalf("pending bookmark report %s result = %q, want dismissed 2", reportID, result)
+		}
+	}
+	if len(db.notifications) != 0 {
+		t.Fatalf("not-guilty bookmark audit must not notify: %v", db.notifications)
+	}
+
+	// 已结案历史允许再次举报同一书签；新的 pending 重新进入被举报态。
+	freshReportID := reportBookmark(bobToken, bobID, 56)
+	if toDatumInt64(db.bookmarks[56]["status"]) != 3 {
+		t.Fatalf("fresh bookmark report status = %v", db.bookmarks[56]["status"])
+	}
+	if response := audit(freshReportID, "2"); response.Code != http.StatusOK {
+		t.Fatalf("audit fresh bookmark report = %d body %s", response.Code, response.Body.String())
+	}
+	if toDatumInt64(db.bookmarks[56]["status"]) != 1 {
+		t.Fatalf("bookmark status after fresh result2 = %v", db.bookmarks[56]["status"])
+	}
+
+	// 删除 pending 举报仍只影响 pending；最后一条被举报人撤回后恢复上架。
 	pendingReportID := reportBookmark(bobToken, bobID, 57)
 	if response := datumJSON(t, engine, http.MethodDelete, "/datum/bookmarkReport/"+pendingReportID, bobToken, nil); response.Code != http.StatusOK {
 		t.Fatalf("delete pending bookmark report = %d body %s", response.Code, response.Body.String())
 	}
 	if toDatumInt64(db.bookmarks[57]["status"]) != 1 {
 		t.Fatalf("bookmark status after pending delete = %v", db.bookmarks[57]["status"])
-	}
-
-	// 已结案历史允许再次举报同一书签。
-	freshReportID := reportBookmark(bobToken, bobID, 55)
-	if toDatumInt64(db.bookmarks[55]["status"]) != 3 {
-		t.Fatalf("fresh bookmark report status = %v", db.bookmarks[55]["status"])
-	}
-	if response := audit(freshReportID, "2"); response.Code != http.StatusOK {
-		t.Fatalf("audit fresh bookmark report = %d body %s", response.Code, response.Body.String())
-	}
-	if toDatumInt64(db.bookmarks[55]["status"]) != 1 {
-		t.Fatalf("bookmark status after fresh result2 = %v", db.bookmarks[55]["status"])
 	}
 }
 

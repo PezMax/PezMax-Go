@@ -215,11 +215,16 @@ func TestDatumBookmarkReportFlowAndAudit(t *testing.T) {
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("audit status = %d body %s", recorder.Code, recorder.Body.String())
 	}
-	if toDatumInt64(db.bookmarks[55]["status"]) != 3 {
-		t.Fatalf("bookmark status = %v, want 3", db.bookmarks[55]["status"])
+	// R1：旧审核入口改走与工作台相同的书签复审状态机，举报属实即下架并通知。
+	if toDatumInt64(db.bookmarks[55]["status"]) != 2 {
+		t.Fatalf("bookmark status = %v, want 2 (taken down)", db.bookmarks[55]["status"])
 	}
-	if len(db.notifications) != 0 {
-		t.Fatalf("bookmark audit must not create notifications: %v", db.notifications)
+	if len(db.notifications) != 1 || toDatumString(db.notifications[0]["notify_type"]) != "4" {
+		t.Fatalf("bookmark audit must notify uploader once with type 4: %v", db.notifications)
+	}
+	bookmarkReport := examBookmarkAuditReportByID(t, db, toDatumInt64(reportID))
+	if toDatumString(bookmarkReport["result"]) != "1" || toDatumString(bookmarkReport["update_by"]) != "admin:1" {
+		t.Fatalf("bookmark report after confirmed audit = %v", bookmarkReport)
 	}
 	recorder = datumJSON(t, engine, http.MethodPut, "/datum/bookmarkReport", bobToken, map[string]interface{}{
 		"reportId": toDatumInt64(reportID), "reason": "再改",

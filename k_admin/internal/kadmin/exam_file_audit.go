@@ -42,6 +42,16 @@ func (s *Store) registerExamFileAuditRoutes(api *gin.RouterGroup) {
 	group.POST("/approve-user", s.requirePermission(examFileAuditPermission), s.examFileAuditApproveUser)
 	group.POST("/reject", s.requirePermission(examFileAuditPermission), s.examFileAuditReject)
 	group.POST("/audit", s.requirePermission(examFileAuditPermission), s.examFileAuditReview)
+
+	// 书签是工作台的第三个内容域：查看仍沿用 system:file:audit:view，
+	// 操作沿用当前统一审核操作码，不新增查看/操作权限。
+	bookmark := group.Group("/bookmark")
+	bookmark.GET("/pending", s.requirePermission(examFileAuditViewPermission), s.examBookmarkAuditPending)
+	bookmark.GET("/reported", s.requirePermission(examFileAuditViewPermission), s.examBookmarkAuditReported)
+	bookmark.POST("/approve", s.requirePermission(examFileAuditPermission), s.examBookmarkAuditApprove)
+	bookmark.POST("/approve-user", s.requirePermission(examFileAuditPermission), s.examBookmarkAuditApproveUser)
+	bookmark.POST("/reject", s.requirePermission(examFileAuditPermission), s.examBookmarkAuditReject)
+	bookmark.POST("/audit", s.requirePermission(examFileAuditPermission), s.examBookmarkAuditReview)
 }
 
 // ---------------------------------------------------------------------------
@@ -123,6 +133,11 @@ func (s *Store) examFileAuditPending(c *gin.Context) {
 	if fileType := examFileAuditInt64(c.Query("fileType")); fileType > 0 {
 		where += ` AND f.file_type = ?`
 		args = append(args, fileType)
+	}
+	if userID := examFileAuditInt64(c.Query("userId")); userID > 0 {
+		// 「通过该用户全部」的确认数量必须按上传者精确过滤，不能拿全局待审数。
+		where += ` AND f.user_id = ?`
+		args = append(args, userID)
 	}
 	if user := strings.TrimSpace(c.Query("user")); user != "" {
 		where += ` AND (CAST(f.user_id AS TEXT) = ? OR f.create_by ILIKE ? OR u.user_name ILIKE ?)`
@@ -739,6 +754,10 @@ func (s *Store) ebookAuditPending(c *gin.Context) {
 		where += ` AND e.ebook_type = ?`
 		args = append(args, ebookType)
 	}
+	if userID := examFileAuditInt64(c.Query("userId")); userID > 0 {
+		where += ` AND e.user_id = ?`
+		args = append(args, userID)
+	}
 	if user := strings.TrimSpace(c.Query("user")); user != "" {
 		where += ` AND (CAST(e.user_id AS TEXT) = ? OR e.create_by ILIKE ? OR u.user_name ILIKE ?)`
 		args = append(args, user, "%"+user+"%", "%"+user+"%")
@@ -920,4 +939,581 @@ func (s *Store) ebookAuditReview(c *gin.Context, ebookID int64, decision, reason
 		response["bannedUserId"] = bannedUserID
 	}
 	httpx.Success(c, response)
+}
+
+// ---------------------------------------------------------------------------
+// 书签审核（kind=bookmark）：ptmj_bookmark / ptmj_bookmark_report 与文件、
+// 电子书共用同一个工作台和三档状态语义：0 待审、1 已通过、2 已拒绝/下架、
+// 3 被举报待复审。举报单 result：0 待处理、1 属实、2 不属实。
+//
+// 书签没有文件、年份、页码等字段，不能硬套 examFileAuditItem；这里使用独立
+// 的行结构，仅分页壳沿用 examFileAuditPage。审核动作与文件域一致：
+//   - 待审通过：0 -> 1，不通知；
+//   - 待审拒绝：0 -> 2，type-4 通知上传者并携带原因；
+//   - 举报属实：3 -> 2，全部待处理举报置 1，type-4 通知；可复用现有封禁；
+//   - 举报不属实：3 -> 1，全部待处理举报置 2，不通知。
+//
+// 新端点与旧 /datum/bookmarkReport/audit/:reportId 都调用
+// examBookmarkAuditApplyReview，避免出现两套书签复审状态机。
+// ---------------------------------------------------------------------------
+
+// examBookmarkAuditMaterialIDOffset 把书签 id 映射到通知表 material_id 的
+// 独立命名空间。ptmj_file 使用原始 file_id，电子书使用 +1e9；书签使用
+// +2e9，避免三种资料的自增 id 相同时互相吞掉 type-4 审核通知。
+const examBookmarkAuditMaterialIDOffset = int64(2_000_000_000)
+
+// examBookmarkAuditItem 是书签待审队列的独立行类型。字段名对齐书签表，
+// 不借用 examFileAuditItem 的 file* 字段；updateBy 记录最后一次处置管理员。
+type examBookmarkAuditItem struct {
+	Kind         string `json:"kind"`
+	BookmarkID   int64  `json:"bookmarkId"`
+	UserID       int64  `json:"userId"`
+	UserName     string `json:"userName"`
+	Title        string `json:"title"`
+	URL          string `json:"url"`
+	Description  string `json:"description"`
+	CoverImage   string `json:"coverImage"`
+	Subject      string `json:"subject"`
+	ResourceType string `json:"resourceType"`
+	Collection   string `json:"collection"`
+	Status       int64  `json:"status"`
+	CreateBy     string `json:"createBy"`
+	CreateTime   string `json:"createTime"`
+	UpdateBy     string `json:"updateBy"`
+	UpdateTime   string `json:"updateTime"`
+	Remark       string `json:"remark"`
+}
+
+// examBookmarkAuditReportedItem 是被举报书签行：在书签快照上附带最新一条
+// 待处理举报。reportUpdateBy / reportUpdateTime 是举报单自身的更新人/时间，
+// 结案后即处理人/处理时间，独立举报处理页可直接复用同一复审路径。
+type examBookmarkAuditReportedItem struct {
+	examBookmarkAuditItem
+	ReportID         int64  `json:"reportId"`
+	ReportReason     string `json:"reportReason"`
+	ReportResult     string `json:"reportResult"`
+	ReportRemark     string `json:"reportRemark"`
+	ReporterID       int64  `json:"reporterId"`
+	ReporterName     string `json:"reporterName"`
+	ReportTime       string `json:"reportTime"`
+	ReportUpdateBy   string `json:"reportUpdateBy"`
+	ReportUpdateTime string `json:"reportUpdateTime"`
+}
+
+func examBookmarkAuditItemFromRow(row map[string]interface{}) examBookmarkAuditItem {
+	return examBookmarkAuditItem{
+		Kind:         "bookmark",
+		BookmarkID:   datum.ScanInt64(row["bookmark_id"]),
+		UserID:       datum.ScanInt64(row["user_id"]),
+		UserName:     datum.ScanString(row["display_name"]),
+		Title:        datum.ScanString(row["title"]),
+		URL:          datum.ScanString(row["url"]),
+		Description:  datum.ScanString(row["description"]),
+		CoverImage:   datumReadableFileURL(datum.ScanString(row["cover_image"])),
+		Subject:      datum.ScanString(row["subject"]),
+		ResourceType: datum.ScanString(row["resource_type"]),
+		Collection:   datum.ScanString(row["collection"]),
+		Status:       datum.ScanInt64(row["status"]),
+		CreateBy:     datum.ScanString(row["create_by"]),
+		CreateTime:   examFileAuditTimeText(row["create_time"]),
+		UpdateBy:     datum.ScanString(row["update_by"]),
+		UpdateTime:   examFileAuditTimeText(row["update_time"]),
+		Remark:       datum.ScanString(row["remark"]),
+	}
+}
+
+// examBookmarkAuditKeyword 统一待审/被举报队列的关键词入口。新前端使用
+// keyword；兼容工作台既有的 title / fileName 查询参数，避免调用方猜参数名。
+func examBookmarkAuditKeyword(c *gin.Context) string {
+	for _, key := range []string{"keyword", "title", "fileName"} {
+		if value := strings.TrimSpace(c.Query(key)); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+// swaggerExamBookmarkAuditPending documents GET /exam-file-audit/bookmark/pending.
+// @Summary 待审核书签队列
+// @Tags 文件审核
+// @Security BearerAuth
+// @Param page query int false "页码"
+// @Param pageSize query int false "每页数量"
+// @Param keyword query string false "标题、网址或描述关键词"
+// @Param user query string false "上传用户（ID 或用户名）"
+// @Param userId query int false "上传用户 ID（精确）"
+// @Param resourceType query string false "资源类型"
+// @Success 200 {object} object
+// @Failure 401 {object} object
+// @Failure 403 {object} object
+// @Router /exam-file-audit/bookmark/pending [get]
+func (s *Store) examBookmarkAuditPending(c *gin.Context) {
+	page, pageSize, err := examFileAuditPageParams(c)
+	if err != nil {
+		httpx.Fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	where := ` WHERE b.status = 0 AND b.del_flag = 0`
+	args := []interface{}{}
+	if keyword := examBookmarkAuditKeyword(c); keyword != "" {
+		pattern := "%" + keyword + "%"
+		where += ` AND (b.title ILIKE ? OR b.url ILIKE ? OR b.description ILIKE ?)`
+		args = append(args, pattern, pattern, pattern)
+	}
+	if resourceType := strings.TrimSpace(c.Query("resourceType")); resourceType != "" {
+		where += ` AND b.resource_type = ?`
+		args = append(args, resourceType)
+	}
+	if userID := examFileAuditInt64(c.Query("userId")); userID > 0 {
+		where += ` AND b.user_id = ?`
+		args = append(args, userID)
+	}
+	if user := strings.TrimSpace(c.Query("user")); user != "" {
+		where += ` AND (CAST(b.user_id AS TEXT) = ? OR b.create_by ILIKE ? OR u.user_name ILIKE ?)`
+		args = append(args, user, "%"+user+"%", "%"+user+"%")
+	}
+
+	pageResult, err := s.examBookmarkAuditList(where, args, page, pageSize)
+	if err != nil {
+		log.Printf("kadmin: exam-bookmark-audit pending list failed: %v", err)
+		httpx.Fail(c, http.StatusInternalServerError, "列表查询失败，请稍后重试")
+		return
+	}
+	httpx.Success(c, pageResult)
+}
+
+// examBookmarkAuditList 组装待审书签分页；被举报队列因需联查举报单单独实现。
+func (s *Store) examBookmarkAuditList(where string, args []interface{}, page, pageSize int) (examFileAuditPage, error) {
+	offset, err := pagination.Offset(page, pageSize)
+	if err != nil {
+		return examFileAuditPage{}, err
+	}
+	countRows, err := s.conn.Query(`SELECT count(*) AS count FROM ptmj_bookmark b
+		LEFT JOIN ptmj_user u ON u.user_id = b.user_id`+where, args...)
+	if err != nil {
+		return examFileAuditPage{}, err
+	}
+	total := int64(0)
+	if len(countRows) > 0 {
+		total = datum.ScanInt64(countRows[0]["count"])
+	}
+	queryArgs := append(append([]interface{}{}, args...), pageSize, offset)
+	rows, err := s.conn.Query(`SELECT b.id AS bookmark_id, b.user_id, b.title, b.url, b.description, b.cover_image,
+			b.subject, b.resource_type, b.collection, b.status, b.create_by, b.create_time, b.update_by, b.update_time, b.remark,
+			COALESCE(NULLIF(u.user_name, ''), b.create_by) AS display_name
+		FROM ptmj_bookmark b
+		LEFT JOIN ptmj_user u ON u.user_id = b.user_id`+where+`
+		ORDER BY b.create_time DESC, b.id DESC
+		LIMIT ? OFFSET ?`, queryArgs...)
+	if err != nil {
+		return examFileAuditPage{}, err
+	}
+	items := make([]examBookmarkAuditItem, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, examBookmarkAuditItemFromRow(row))
+	}
+	return examFileAuditPage{Items: items, Total: total, Page: page, PageSize: pageSize}, nil
+}
+
+// swaggerExamBookmarkAuditReported documents GET /exam-file-audit/bookmark/reported.
+// @Summary 被举报书签复审队列（联查最新待处理举报）
+// @Tags 文件审核
+// @Security BearerAuth
+// @Param page query int false "页码"
+// @Param pageSize query int false "每页数量"
+// @Param keyword query string false "标题、网址或举报原因关键词"
+// @Success 200 {object} object
+// @Failure 401 {object} object
+// @Failure 403 {object} object
+// @Router /exam-file-audit/bookmark/reported [get]
+func (s *Store) examBookmarkAuditReported(c *gin.Context) {
+	page, pageSize, err := examFileAuditPageParams(c)
+	if err != nil {
+		httpx.Fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	offset, err := pagination.Offset(page, pageSize)
+	if err != nil {
+		httpx.Fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	join := ` JOIN LATERAL (
+		SELECT rp.report_id, rp.reason AS report_reason, rp.result AS report_result,
+			rp.remark AS report_remark, rp.user_id AS reporter_id, rp.create_time AS report_time,
+			rp.update_by AS report_update_by, rp.update_time AS report_update_time
+		FROM ptmj_bookmark_report rp
+		WHERE rp.bookmark_id = b.id AND rp.result = '0'
+		ORDER BY rp.report_id DESC
+		LIMIT 1
+	) rp ON true
+	LEFT JOIN ptmj_user ru ON ru.user_id = rp.reporter_id`
+	where := ` WHERE b.status = 3 AND b.del_flag = 0`
+	args := []interface{}{}
+	if keyword := examBookmarkAuditKeyword(c); keyword != "" {
+		pattern := "%" + keyword + "%"
+		where += ` AND (b.title ILIKE ? OR b.url ILIKE ? OR rp.report_reason ILIKE ?)`
+		args = append(args, pattern, pattern, pattern)
+	}
+
+	countRows, err := s.conn.Query(`SELECT count(*) AS count FROM ptmj_bookmark b`+join+where, args...)
+	if err != nil {
+		log.Printf("kadmin: exam-bookmark-audit reported count failed: %v", err)
+		httpx.Fail(c, http.StatusInternalServerError, "列表查询失败，请稍后重试")
+		return
+	}
+	total := int64(0)
+	if len(countRows) > 0 {
+		total = datum.ScanInt64(countRows[0]["count"])
+	}
+	queryArgs := append(append([]interface{}{}, args...), pageSize, offset)
+	rows, err := s.conn.Query(`SELECT b.id AS bookmark_id, b.user_id, b.title, b.url, b.description, b.cover_image,
+			b.subject, b.resource_type, b.collection, b.status, b.create_by, b.create_time, b.update_by, b.update_time, b.remark,
+			COALESCE(NULLIF(u.user_name, ''), b.create_by) AS display_name,
+			rp.report_id, rp.report_reason, rp.report_result, rp.report_remark, rp.reporter_id, rp.report_time,
+			rp.report_update_by, rp.report_update_time,
+			COALESCE(NULLIF(ru.user_name, ''), CAST(rp.reporter_id AS TEXT)) AS reporter_name
+		FROM ptmj_bookmark b
+		LEFT JOIN ptmj_user u ON u.user_id = b.user_id`+join+where+`
+		ORDER BY rp.report_time DESC, b.id DESC
+		LIMIT ? OFFSET ?`, queryArgs...)
+	if err != nil {
+		log.Printf("kadmin: exam-bookmark-audit reported list failed: %v", err)
+		httpx.Fail(c, http.StatusInternalServerError, "列表查询失败，请稍后重试")
+		return
+	}
+	items := make([]examBookmarkAuditReportedItem, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, examBookmarkAuditReportedItem{
+			examBookmarkAuditItem: examBookmarkAuditItemFromRow(row),
+			ReportID:              datum.ScanInt64(row["report_id"]),
+			ReportReason:          datum.ScanString(row["report_reason"]),
+			ReportResult:          datum.ScanString(row["report_result"]),
+			ReportRemark:          datum.ScanString(row["report_remark"]),
+			ReporterID:            datum.ScanInt64(row["reporter_id"]),
+			ReporterName:          datum.ScanString(row["reporter_name"]),
+			ReportTime:            examFileAuditTimeText(row["report_time"]),
+			ReportUpdateBy:        datum.ScanString(row["report_update_by"]),
+			ReportUpdateTime:      examFileAuditTimeText(row["report_update_time"]),
+		})
+	}
+	httpx.Success(c, examFileAuditPage{Items: items, Total: total, Page: page, PageSize: pageSize})
+}
+
+// swaggerExamBookmarkAuditApprove documents POST /exam-file-audit/bookmark/approve.
+// @Summary 多选批量通过待审核书签（0→1）
+// @Tags 文件审核
+// @Security BearerAuth
+// @Param payload body object true "{\"bookmarkIds\": [101]}"
+// @Success 200 {object} object
+// @Failure 400 {object} object
+// @Failure 401 {object} object
+// @Failure 403 {object} object
+// @Router /exam-file-audit/bookmark/approve [post]
+func (s *Store) examBookmarkAuditApprove(c *gin.Context) {
+	var req struct {
+		BookmarkIDs []int64 `json:"bookmarkIds"`
+		// FileIDs 是给沿用文件审核请求体的调用方保留的别名；新调用方应使用 bookmarkIds。
+		FileIDs []int64 `json:"fileIds"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		httpx.Fail(c, http.StatusBadRequest, "请选择要通过的书签")
+		return
+	}
+	rawIDs := req.BookmarkIDs
+	if len(rawIDs) == 0 {
+		rawIDs = req.FileIDs
+	}
+	if len(rawIDs) == 0 {
+		httpx.Fail(c, http.StatusBadRequest, "请选择要通过的书签")
+		return
+	}
+	if len(rawIDs) > 200 {
+		httpx.Fail(c, http.StatusBadRequest, "单次最多通过 200 个书签")
+		return
+	}
+	ids := make([]int64, 0, len(rawIDs))
+	seen := make(map[int64]bool, len(rawIDs))
+	placeholders := make([]string, 0, len(rawIDs))
+	for _, id := range rawIDs {
+		if id <= 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+		placeholders = append(placeholders, "?")
+	}
+	if len(ids) == 0 {
+		httpx.Fail(c, http.StatusBadRequest, "请选择要通过的书签")
+		return
+	}
+	reviewer := s.examFileAuditReviewer(c)
+	queryArgs := append([]interface{}{reviewer}, idsToInterfaces(ids)...)
+	result, err := s.conn.Exec(`UPDATE ptmj_bookmark SET status = 1, update_by = ?, update_time = CURRENT_TIMESTAMP
+		WHERE id IN (`+strings.Join(placeholders, ",")+`) AND status = 0 AND del_flag = 0`, queryArgs...)
+	if err != nil {
+		log.Printf("kadmin: exam-bookmark-audit batch approve failed: %v", err)
+		httpx.Fail(c, http.StatusInternalServerError, "审核操作失败，请稍后重试")
+		return
+	}
+	approved, _ := result.RowsAffected()
+	httpx.Success(c, gin.H{"approved": approved})
+}
+
+// swaggerExamBookmarkAuditApproveUser documents POST /exam-file-audit/bookmark/approve-user.
+// @Summary 单个用户的全部待审核书签一键通过
+// @Tags 文件审核
+// @Security BearerAuth
+// @Param payload body object true "{\"userId\": 7}"
+// @Success 200 {object} object
+// @Failure 400 {object} object
+// @Failure 401 {object} object
+// @Failure 403 {object} object
+// @Router /exam-file-audit/bookmark/approve-user [post]
+func (s *Store) examBookmarkAuditApproveUser(c *gin.Context) {
+	var req struct {
+		UserID int64 `json:"userId"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.UserID <= 0 {
+		httpx.Fail(c, http.StatusBadRequest, "用户 ID 不正确")
+		return
+	}
+	reviewer := s.examFileAuditReviewer(c)
+	result, err := s.conn.Exec(`UPDATE ptmj_bookmark SET status = 1, update_by = ?, update_time = CURRENT_TIMESTAMP
+		WHERE user_id = ? AND status = 0 AND del_flag = 0`, reviewer, req.UserID)
+	if err != nil {
+		log.Printf("kadmin: exam-bookmark-audit approve-user failed: %v", err)
+		httpx.Fail(c, http.StatusInternalServerError, "审核操作失败，请稍后重试")
+		return
+	}
+	approved, _ := result.RowsAffected()
+	httpx.Success(c, gin.H{"approved": approved})
+}
+
+// swaggerExamBookmarkAuditReject documents POST /exam-file-audit/bookmark/reject.
+// @Summary 拒绝待审核书签（0→2，原因必填并通知用户）
+// @Tags 文件审核
+// @Security BearerAuth
+// @Param payload body object true "{\"bookmarkId\": 101, \"reason\": \"链接失效\"}"
+// @Success 200 {object} object
+// @Failure 400 {object} object
+// @Failure 401 {object} object
+// @Failure 403 {object} object
+// @Failure 404 {object} object
+// @Router /exam-file-audit/bookmark/reject [post]
+func (s *Store) examBookmarkAuditReject(c *gin.Context) {
+	var req struct {
+		BookmarkID int64 `json:"bookmarkId"`
+		// FileID 是给沿用文件审核请求体的调用方保留的别名。
+		FileID int64  `json:"fileId"`
+		Reason string `json:"reason"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		httpx.Fail(c, http.StatusBadRequest, "书签 ID 不正确")
+		return
+	}
+	bookmarkID := req.BookmarkID
+	if bookmarkID <= 0 {
+		bookmarkID = req.FileID
+	}
+	if bookmarkID <= 0 {
+		httpx.Fail(c, http.StatusBadRequest, "书签 ID 不正确")
+		return
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		httpx.Fail(c, http.StatusBadRequest, "请填写拒绝原因")
+		return
+	}
+	if len([]rune(reason)) > 500 {
+		httpx.Fail(c, http.StatusBadRequest, "拒绝原因不能超过 500 个字符")
+		return
+	}
+	bookmark, found, err := datum.NewBookmarkRepo(s.conn).FindByID(bookmarkID)
+	if err != nil {
+		log.Printf("kadmin: exam-bookmark-audit reject lookup failed: %v", err)
+		httpx.Fail(c, http.StatusInternalServerError, "书签查询失败，请稍后重试")
+		return
+	}
+	if !found || bookmark.Status != 0 {
+		httpx.Fail(c, http.StatusNotFound, "书签不存在或状态已变化")
+		return
+	}
+	reviewer := s.examFileAuditReviewer(c)
+	updated, err := s.examBookmarkAuditSetStatus(bookmarkID, 0, 2, reviewer)
+	if err != nil {
+		log.Printf("kadmin: exam-bookmark-audit reject update failed: %v", err)
+		httpx.Fail(c, http.StatusInternalServerError, "审核操作失败，请稍后重试")
+		return
+	}
+	if !updated {
+		httpx.Fail(c, http.StatusNotFound, "书签不存在或状态已变化")
+		return
+	}
+	subject := examBookmarkAuditNotificationSubject(bookmark.Title)
+	if notifyErr := datum.NewNotificationRepo(s.conn).CreateFileAuditNotification(
+		bookmarkID+examBookmarkAuditMaterialIDOffset,
+		bookmark.UserID,
+		fmt.Sprintf("您的书签《%s》未通过审核", subject),
+		reason,
+	); notifyErr != nil {
+		log.Printf("kadmin: exam-bookmark-audit reject notification failed: %v", notifyErr)
+	}
+	httpx.Success(c, gin.H{"bookmarkId": bookmarkID, "decision": "reject"})
+}
+
+// swaggerExamBookmarkAuditReview documents POST /exam-file-audit/bookmark/audit.
+// @Summary 被举报书签复审（approve=举报不属实恢复上架，reject=举报属实下架）
+// @Tags 文件审核
+// @Security BearerAuth
+// @Param payload body object true "{\"bookmarkId\": 101, \"decision\": \"approve|reject\", \"reason\": \"复审原因\", \"banUser\": false}"
+// @Success 200 {object} object
+// @Failure 400 {object} object
+// @Failure 401 {object} object
+// @Failure 403 {object} object
+// @Failure 404 {object} object
+// @Router /exam-file-audit/bookmark/audit [post]
+func (s *Store) examBookmarkAuditReview(c *gin.Context) {
+	var req struct {
+		BookmarkID int64 `json:"bookmarkId"`
+		// FileID 是给沿用文件审核请求体的调用方保留的别名。
+		FileID   int64  `json:"fileId"`
+		Decision string `json:"decision"`
+		Reason   string `json:"reason"`
+		BanUser  bool   `json:"banUser"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		httpx.Fail(c, http.StatusBadRequest, "书签 ID 不正确")
+		return
+	}
+	bookmarkID := req.BookmarkID
+	if bookmarkID <= 0 {
+		bookmarkID = req.FileID
+	}
+	if bookmarkID <= 0 {
+		httpx.Fail(c, http.StatusBadRequest, "书签 ID 不正确")
+		return
+	}
+	response, status, message := s.examBookmarkAuditApplyReview(c, bookmarkID, req.Decision, strings.TrimSpace(req.Reason), req.BanUser)
+	if status != http.StatusOK {
+		httpx.Fail(c, status, message)
+		return
+	}
+	httpx.Success(c, response)
+}
+
+// examBookmarkAuditSetStatus 以 from 状态为条件原子迁移书签状态，并把操作人
+// 写入 update_by（ptmj_bookmark 没有独立 reviewer 列）。RowsAffected=0 表示
+// 书签已删除或状态已被其他审核员改变，由调用方按状态冲突处理。
+func (s *Store) examBookmarkAuditSetStatus(bookmarkID, from, to int64, reviewer string) (bool, error) {
+	result, err := s.conn.Exec(`UPDATE ptmj_bookmark SET status = ?, update_by = ?, update_time = CURRENT_TIMESTAMP
+		WHERE id = ? AND status = ? AND del_flag = 0`, to, reviewer, bookmarkID, from)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
+// examBookmarkAuditNotificationSubject 把书名截到通知标题可容纳的长度：
+// ptmj_notification.title 是 varchar(200)，而书签标题上限 500，超长会整条
+// 插入失败并导致用户收不到审核结果。截断只影响通知展示，不改书签原数据。
+func examBookmarkAuditNotificationSubject(title string) string {
+	const maxRunes = 180
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return "未命名书签"
+	}
+	runes := []rune(title)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes]) + "…"
+	}
+	return title
+}
+
+// examBookmarkAuditApplyReview 是书签被举报复审的唯一状态机实现。新工作台
+// 端点按 bookmarkId 调用，旧举报审核端点按 reportId 找到书签后也调用这里。
+// 复审针对书签整体：一条结论结清该书签全部待处理举报，避免残留永久 pending。
+func (s *Store) examBookmarkAuditApplyReview(c *gin.Context, bookmarkID int64, decision, reason string, banUser bool) (gin.H, int, string) {
+	if decision != "approve" && decision != "reject" {
+		return nil, http.StatusBadRequest, "审核结论不正确：approve-通过 reject-拒绝"
+	}
+	if banUser && decision != "reject" {
+		return nil, http.StatusBadRequest, "仅举报属实时可封禁上传者"
+	}
+	if reason == "" {
+		return nil, http.StatusBadRequest, "请填写审核原因"
+	}
+	if len([]rune(reason)) > 500 {
+		return nil, http.StatusBadRequest, "审核原因不能超过 500 个字符"
+	}
+	bookmark, found, err := datum.NewBookmarkRepo(s.conn).FindByID(bookmarkID)
+	if err != nil {
+		log.Printf("kadmin: exam-bookmark-audit review lookup failed: %v", err)
+		return nil, http.StatusInternalServerError, "审核失败，请稍后重试"
+	}
+	if !found || bookmark.Status != 3 {
+		return nil, http.StatusNotFound, "书签不存在或不在被举报状态"
+	}
+	reportRepo := datum.NewBookmarkReportRepo(s.conn)
+	reports, err := reportRepo.ListByBookmark(bookmarkID)
+	if err != nil {
+		log.Printf("kadmin: exam-bookmark-audit pending reports failed: %v", err)
+		return nil, http.StatusInternalServerError, "审核失败，请稍后重试"
+	}
+	pendingReportIDs := make([]int64, 0, len(reports))
+	for _, report := range reports {
+		if report.Result == "0" {
+			pendingReportIDs = append(pendingReportIDs, report.ReportID)
+		}
+	}
+	if len(pendingReportIDs) == 0 {
+		return nil, http.StatusBadRequest, "该书签没有待处理的举报"
+	}
+
+	reviewer := s.examFileAuditReviewer(c)
+	// approve=举报不属实（恢复 1、举报置 2）；reject=举报属实（下架 2、举报置 1）。
+	reportResult, bookmarkStatus := "1", int64(2)
+	if decision == "approve" {
+		reportResult, bookmarkStatus = "2", 1
+	}
+	updated, err := s.examBookmarkAuditSetStatus(bookmarkID, 3, bookmarkStatus, reviewer)
+	if err != nil {
+		log.Printf("kadmin: exam-bookmark-audit review status update failed: %v", err)
+		return nil, http.StatusInternalServerError, "审核失败，请稍后重试"
+	}
+	if !updated {
+		return nil, http.StatusNotFound, "书签不存在或不在被举报状态"
+	}
+	for _, reportID := range pendingReportIDs {
+		if err := reportRepo.SetResult(reportID, reportResult, reviewer, reason); err != nil {
+			log.Printf("kadmin: exam-bookmark-audit settle report %d failed: %v", reportID, err)
+			return nil, http.StatusInternalServerError, "审核失败，请稍后重试"
+		}
+	}
+	if decision == "reject" {
+		subject := examBookmarkAuditNotificationSubject(bookmark.Title)
+		if notifyErr := datum.NewNotificationRepo(s.conn).CreateFileAuditNotification(
+			bookmarkID+examBookmarkAuditMaterialIDOffset,
+			bookmark.UserID,
+			fmt.Sprintf("您的书签《%s》因举报属实已下架", subject),
+			reason,
+		); notifyErr != nil {
+			log.Printf("kadmin: exam-bookmark-audit review notification failed: %v", notifyErr)
+		}
+	}
+	bannedUserID := int64(0)
+	if banUser && decision == "reject" {
+		if err := s.examFileAuditBanUploader(c, bookmark.UserID); err != nil {
+			return nil, http.StatusInternalServerError, "封禁上传者失败：" + err.Error()
+		}
+		bannedUserID = bookmark.UserID
+	}
+	response := gin.H{"bookmarkId": bookmarkID, "decision": decision}
+	if bannedUserID > 0 {
+		response["bannedUserId"] = bannedUserID
+	}
+	return response, http.StatusOK, ""
 }
