@@ -74,8 +74,8 @@ func TestLoginThenAuthenticatedInfoAndTree(t *testing.T) {
 	if err := json.Unmarshal(info.Data, &identity); err != nil {
 		t.Fatalf("decode user info data: %v; data=%s", err, truncate(info.Data))
 	}
-	if identity.Username != "wrong-admin" {
-		t.Fatalf("user info username=%q, want %q", identity.Username, "wrong-admin")
+	if identity.Username != user {
+		t.Fatalf("user info username=%q, want %q", identity.Username, user)
 	}
 	if identity.UserID <= 0 {
 		t.Fatalf("user info userId=%d, want positive", identity.UserID)
