@@ -1,118 +1,146 @@
 # 本地起真库跑集成测试
 
-集成测试在真实 PostgreSQL / Redis 上跑“登录 → 拿 token → 文件树”链路，
-CI 的 `integration` job 使用同一套环境。
+集成测试在真实 PostgreSQL / Redis 上跑：
 
-## 前置
+- `POST /api/auth/login` 拿 `accessToken`；
+- `GET /api/user/info`：带 token 返回正确身份，不带/错误 token 返回 401；
+- `GET /datum/file/tree`：返回的树里必须出现预置的已过审文件 `ci-tree-probe.pdf`。
 
-- Docker Desktop（或 Docker Engine + Compose v2）
-- Go 1.22.10+
-- 端口 25432 / 26379 未被占用（仓库根 Compose 默认值）
+CI 的 `integration (postgres+redis+minio)` job 使用同一套环境（名称沿用历史值，实际只启动 postgres/redis）。
 
-## 步骤
-
-### 1. 起依赖
-
-在仓库根目录：
+## 一键（推荐）
 
 ```bash
-docker compose up -d postgres redis
-docker compose ps
+bash scripts/it.sh
 ```
 
-等到 postgres 和 redis 都是 `healthy`。首次启动会导入
-`k_admin/tests/data/admin_pg.sql` 与 `k_admin/sql/ptmj_schema.sql`，
-并创建管理员账号 `admin` / `admin`。
+脚本不依赖未提交的 `.env`，自己完成：
 
-### 2. 填 `k_admin/.env`
+1. 启动隔离的 PostgreSQL（`127.0.0.1:25433`）和 Redis（`127.0.0.1:26380`）；
+2. 建库 `pezmax_it`，导入 `k_admin/tests/data/admin_pg.sql` 与 `k_admin/sql/ptmj_schema.sql`；
+3. 种一条已过审文件 `ci-tree-probe.pdf`；
+4. 生成临时系统配置（`security.captcha_enabled=false`），通过 `KADMIN_SYSTEM_CONFIG_PATH` 注入；
+5. 编译并启动后端（`127.0.0.1:19033`），等 `/api/auth/captcha` 就绪；
+6. 跑 `go test -tags=integration ./internal/integration/... -count=1 -v`；
+7. 结束后删除容器与临时文件。
 
-```dotenv
-KADMIN_DB_HOST=127.0.0.1
-KADMIN_DB_PORT=25432
-KADMIN_DB_USER=postgres
-KADMIN_DB_PASSWORD=pezmax_dev_pwd
-KADMIN_DB_NAME=pezmax
-KADMIN_APP_HOST=127.0.0.1
-KADMIN_APP_PORT=9033
-KADMIN_APP_DEBUG=true
-KADMIN_REDIS_HOST=127.0.0.1
-KADMIN_REDIS_PORT=26379
-KADMIN_REDIS_PASSWORD=pezmax_redis_pwd
-KADMIN_REDIS_DB=0
-KADMIN_JWT_SECRET=dev-only-jwt-secret-at-least-32-bytes-long
-KADMIN_MINIO_ENABLED=false
+需要：Docker、Go 1.22.10+、curl。Windows 上用 Git Bash 或 WSL 执行。
+
+> 端口 25433/26380/19033 是脚本专用的，避开仓库根 Compose 的 25432/26379/9033，可以同时开着开发环境。
+
+## 本次实际运行记录
+
+环境：Windows + Docker Desktop，本机已有 `postgres:16-alpine`、`redis:7-alpine` 镜像，Git Bash。
+
+```text
+$ bash scripts/it.sh
+==> starting PostgreSQL and Redis containers
+==> waiting for PostgreSQL and Redis
+==> loading schema and seeding one approved file
+==> building backend
+==> starting backend on 127.0.0.1:19033
+==> running integration tests
+=== RUN   TestLoginThenAuthenticatedInfoAndTree
+    login_tree_test.go:103: auth ok (no-token=401, bad-token=401, valid=admin); tree contains "ci-tree-probe.pdf"
+--- PASS: TestLoginThenAuthenticatedInfoAndTree (0.19s)
+PASS
+ok  	github.com/GoAdminGroup/go-admin/internal/integration	1.375s
 ```
 
-密码与根目录 `.env` 的 `PEZMAX_DB_PASSWORD` / `PEZMAX_REDIS_PASSWORD` 保持一致。
+截图/日志位置：运行 `bash scripts/it.sh` 时终端输出即可；脚本失败时会额外打印后端日志。
 
-### 3. 起后端
+有效性验证（本地）：把 `identity.Username` 的断言临时改成 `"wrong-admin"` 后，测试失败并输出
+`user info username="admin", want "wrong-admin"`；恢复断言后重新运行 `PASS`（1.359s）。
+CI 上的红/绿两次运行记录见 PR 描述。
+
+## 手动跑（不用脚本时）
+
+1. 起依赖并准备数据：
+
+```bash
+docker run -d --name pezmax-it-postgres \
+  -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=it -e POSTGRES_DB=pezmax_it \
+  -p 127.0.0.1:25433:5432 postgres:16-alpine
+docker run -d --name pezmax-it-redis \
+  -p 127.0.0.1:26380:6379 redis:7-alpine redis-server --requirepass it
+
+docker exec -i pezmax-it-postgres psql -U postgres -d pezmax_it -v ON_ERROR_STOP=1 < k_admin/tests/data/admin_pg.sql
+docker exec -i pezmax-it-postgres psql -U postgres -d pezmax_it -v ON_ERROR_STOP=1 < k_admin/sql/ptmj_schema.sql
+docker exec -i pezmax-it-postgres psql -U postgres -d pezmax_it -v ON_ERROR_STOP=1 <<'SQL'
+DELETE FROM ptmj_file WHERE file_name = 'ci-tree-probe.pdf';
+INSERT INTO ptmj_file (user_id, file_name, file_url, file_size, file_format, file_year, file_type, file_school, file_subject, reviewer, file_status, del_flag, create_by, update_by)
+VALUES (1, 'ci-tree-probe.pdf', 'http://127.0.0.1/ci-tree-probe.pdf', 12, 'pdf', 2026, 1, 'CI School', 'CI Subject', 'ci', 1, 0, 'ci', 'ci');
+SQL
+```
+
+2. 生成关闭验证码的临时配置：
+
+```bash
+echo '{"security.captcha_enabled":"false"}' > /tmp/ci-system-config.json
+```
+
+3. 启动后端（环境变量也可写进本地 `k_admin/.env`，但 CI 不依赖它）：
 
 ```bash
 cd k_admin
-go run .
+KADMIN_DB_HOST=127.0.0.1 KADMIN_DB_PORT=25433 KADMIN_DB_USER=postgres \
+KADMIN_DB_PASSWORD=it KADMIN_DB_NAME=pezmax_it \
+KADMIN_APP_HOST=127.0.0.1 KADMIN_APP_PORT=19033 KADMIN_APP_DEBUG=true \
+KADMIN_REDIS_HOST=127.0.0.1 KADMIN_REDIS_PORT=26380 KADMIN_REDIS_PASSWORD=it KADMIN_REDIS_DB=0 \
+KADMIN_JWT_SECRET=it-only-jwt-secret-at-least-32-bytes KADMIN_MINIO_ENABLED=false \
+KADMIN_SYSTEM_CONFIG_PATH=/tmp/ci-system-config.json \
+  go run .
 ```
 
-看到 `Listening ... 127.0.0.1:9033` 后，另开一个终端。
-
-### 4. 跑集成测试
+4. 另开终端跑测试：
 
 ```bash
-PEZMAX_IT_BASE_URL=http://127.0.0.1:9033 \
+cd k_admin
+PEZMAX_IT_BASE_URL=http://127.0.0.1:19033 \
 PEZMAX_IT_USER=admin \
 PEZMAX_IT_PASS=admin \
-go test -tags=integration ./internal/integration/... -count=1 -v
+PEZMAX_IT_FILE_NAME=ci-tree-probe.pdf \
+  go test -tags=integration ./internal/integration/... -count=1 -v
 ```
 
-Windows PowerShell：
+Windows PowerShell 用 `$env:XXX='...'` 逐条设置。
 
-```powershell
-$env:PEZMAX_IT_BASE_URL='http://127.0.0.1:9033'
-$env:PEZMAX_IT_USER='admin'
-$env:PEZMAX_IT_PASS='admin'
-go test -tags=integration ./internal/integration/... -count=1 -v
-```
+## 验证码
 
-期望：
-
-```
-=== RUN   TestLoginThenFileTree
-    login_tree_test.go:47: login ok, tree nodes=N
---- PASS: TestLoginThenFileTree
-```
+仓库 `k_admin/data/system_config.json` 默认 `security.captcha_enabled=true`，
+`POST /api/auth/login` 不带验证码会返回 400。集成测试不改仓库里的默认配置，
+而是由脚本/CI 写一份临时 JSON 并通过 `KADMIN_SYSTEM_CONFIG_PATH` 指向它。
 
 ## 环境变量
 
-| 变量 | 必填 | 说明 |
+| 变量 | 默认 | 说明 |
 |---|---|---|
-| `PEZMAX_IT_BASE_URL` | 是 | 后端地址，如 `http://127.0.0.1:9033` |
-| `PEZMAX_IT_USER` | 否 | 默认 `admin` |
-| `PEZMAX_IT_PASS` | 否 | 默认 `admin` |
+| `PEZMAX_IT_BASE_URL` | 必填 | 后端地址 |
+| `PEZMAX_IT_USER` | `admin` | 登录账号 |
+| `PEZMAX_IT_PASS` | `admin` | 登录密码 |
+| `PEZMAX_IT_FILE_NAME` | `ci-tree-probe.pdf` | 断言出现在树里的文件 |
 
-## 测试做了什么
+## CI 对应 job
 
-1. `POST /api/auth/login`，校验 `code=0` 并取出 `accessToken`；
-2. 带上 Bearer token `GET /datum/file/tree`；
-3. 校验 `code=0`、`data` 是数组、`hash` 非空。
+`.github/workflows/ci.yml` 的 `integration (postgres+redis+minio)` job：
 
-失败时会打印状态码和响应前 512 字节，方便定位是登录、权限还是数据库问题。
+| 步骤 | 内容 |
+|---|---|
+| services | `postgres:16-alpine`、`bitnamilegacy/redis:7.2`（带密码健康检查） |
+| 数据库 | `psql` 导入 `admin_pg.sql`、`ptmj_schema.sql`，并种 `ci-tree-probe.pdf` |
+| 配置 | 写临时 `k_admin/.env` 和 `/tmp/ci-system-config.json`（验证码关闭） |
+| 启动 | 编译后端，等待 `GET /api/auth/captcha` 返回 200 |
+| 测试 | `go test -tags=integration ./internal/integration/... -count=1 -v` |
+| 清理 | `trap` 关闭后端；job 限时 15 分钟，失败时打印后端日志 |
+
+MinIO 不在这个 job 里：测试设置 `KADMIN_MINIO_ENABLED=false`，登录/信息/文件树链路不读写对象存储，保留空服务只会拖慢或拖挂。job 名称沿用 `integration (postgres+redis+minio)`，避免改变既有检查上下文。
 
 ## 常见问题
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| 连接被拒绝 | 后端没起或端口不是 9033 | 看 `go run .` 日志 |
-| 登录 400 / 需要验证码 | 安全策略开了验证码 | 管理后台关闭，或改用接口 token |
-| `data is not an array` | 文件树接口返回了错误结构 | 看响应体，确认路由前缀 |
-| 503 | Redis 不可用 | `docker compose ps` / 日志 |
-| 库是空的 | volume 已存在，初始化 SQL 没重跑 | `docker compose down -v` 后重来（**仅本地**） |
-
-## CI 对应 job
-
-`.github/workflows/ci.yml` 的 `integration` job：
-
-- services：`postgres:16-alpine`、`bitnami/redis:7.2`、`minio/minio:latest`；
-- 用 `psql` 导入仓库现有 SQL，不手写 schema；
-- 写入临时 `k_admin/.env`；
-- 编译并启动后端，`curl /admin` 等到就绪；
-- 跑 `go test -tags=integration ./internal/integration/...`；
-- 整体限时 15 分钟，失败时打印后端日志。
+| 端口被占用 | 上次脚本没清理 | `docker rm -f pezmax-it-postgres pezmax-it-redis` |
+| backend did not become ready | 配置/数据库错误 | 看脚本打印的后端日志 |
+| 登录 400 | 验证码仍开启 | 确认 `KADMIN_SYSTEM_CONFIG_PATH` 指向的文件里是 `false` |
+| token 校验失败 | 登录未成功或 JWT 密钥不一致 | 核对 `KADMIN_JWT_SECRET` |
+| 树里没有文件 | 种子没导进去或未过审 | 确认 `file_status=1 AND del_flag=0` |
